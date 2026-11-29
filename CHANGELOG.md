@@ -5,6 +5,15 @@
 
 ## [Unreleased]
 
+## [1.2.0] — 2026-11-29
+
+Этап «OTA через Wi-Fi»: обновление прошивки без кабеля и без компьютера. Это
+первый канал доставки кода на устройство, поэтому он и вынесен в отдельный этап
+(Р-051): ошибка здесь не показывает неверную цифру на экране, а оставляет плату
+без запускающейся прошивки. Порядок приёмки выбран по той же причине — сценарий
+С11 (плохой образ) проходится **раньше** С9 (хороший): важнее узнать, что будет
+при плохом образе, чем что образ вообще заливается.
+
 ### Добавлено
 
 - **Список версий с GitHub на экране `Ctrl+U` — выбрать и поставить без
@@ -1284,7 +1293,8 @@ SD-карте, а у человека появляется экран архив
 - Юнит-тесты на хосте: 78 тестов (форматирование, раскладка, настройки, список
   сетей), `./scripts/check.sh docker` зелёный.
 
-[Unreleased]: https://github.com/GolovkoStepan/tab5_ai_assistant/compare/v1.1.0...HEAD
+[Unreleased]: https://github.com/GolovkoStepan/tab5_ai_assistant/compare/v1.2.0...HEAD
+[1.2.0]: https://github.com/GolovkoStepan/tab5_ai_assistant/compare/v1.1.0...v1.2.0
 [1.1.0]: https://github.com/GolovkoStepan/tab5_ai_assistant/compare/v1.0.0...v1.1.0
 [1.0.0]: https://github.com/GolovkoStepan/tab5_ai_assistant/compare/v0.5.0...v1.0.0
 [0.5.0]: https://github.com/GolovkoStepan/tab5_ai_assistant/compare/v0.4.0...v0.5.0
