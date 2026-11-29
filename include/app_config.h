@@ -35,4 +35,15 @@ constexpr int kBatteryShutdownPercent = 5;
 constexpr int kMaxAgentSteps = 8;
 constexpr size_t kMaxToolResultBytes = 4096;
 
+/// Репозиторий, из релизов которого можно обновляться с устройства.
+///
+/// Адрес API, а не полный список файлов: список релизов — единственный способ
+/// узнать и версии, и SHA-256 ассета (GitHub отдаёт `digest` в ответе), не
+/// скачивая три мегабайта ради проверки.
+///
+/// `per_page` совпадает с `github::kMaxReleases`: просить больше, чем влезает
+/// в память, значит качать ответ впустую.
+constexpr const char* kReleasesUrl =
+    "https://api.github.com/repos/GolovkoStepan/tab5_ai_assistant/releases?per_page=20";
+
 }  // namespace cfg

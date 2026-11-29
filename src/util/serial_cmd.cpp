@@ -162,6 +162,36 @@ Kind parse(const char* line, size_t len, const char** out_text, size_t* out_len)
         return Kind::Screen;
     }
 
+    // `put …` — приём файла по Serial. Как и у `ota`, аргументы разбирает
+    // отдельная функция: их до трёх, и в `out_text` они не помещаются.
+    if (starts_with_ci(s, n, "put") && (n == 3 || is_space(s[3]))) {
+        const PutArgs args = parse_put(s, n);
+        if (!args.valid) return Kind::Unknown;
+        switch (args.step) {
+        case PutArgs::Step::Begin: return Kind::PutBegin;
+        case PutArgs::Step::Data: return Kind::PutData;
+        case PutArgs::Step::End: return Kind::PutEnd;
+        }
+        return Kind::Unknown;
+    }
+
+    // `ota …` — обновление прошивки. Разбор аргументов отдельной функцией:
+    // у команды два параметра, и в `parse()` они не помещаются.
+    if (starts_with_ci(s, n, "ota") && (n == 3 || is_space(s[3]))) {
+        const OtaArgs args = parse_ota(s, n);
+        if (!args.valid) return Kind::Help;
+        // `ota status` — единственное слово без пути.
+        {
+            size_t start = 3;
+            while (start < n && is_space(s[start]))
+                ++start;
+            if (word_is(s + start, n - start, "status")) return Kind::OtaStatus;
+            if (word_is(s + start, n - start, "releases")) return Kind::OtaReleases;
+        }
+        if (args.github) return Kind::OtaGh;
+        return args.start ? Kind::OtaStart : Kind::OtaCheck;
+    }
+
     // `ask <текст>` и `> <текст>`.
     size_t start = 0;
     const bool is_ask = starts_with_ci(s, n, "ask") && (n == 3 || is_space(s[3]));
@@ -194,11 +224,215 @@ const char* help_text()
            "\"thread\" — распечатать тред; \"wifi off\"/\"wifi on\" — выключить и включить сеть; "
            "\"api <адрес>\" — подменить адрес API (проверка на своём сервере); "
            "\"tz <зона>\" — сменить таймзону, формат POSIX: \"tz YEKT-5\"; "
-           "\"screen <имя>\" — открыть экран: chat, threads, notes, wifi, api, help, diag, about, settings; "
+           "\"screen <имя>\" — открыть экран: chat, threads, notes, wifi, api, help, diag, about, settings, ota; "
            "\"dev <шаг>\" — шаг параметра: bright+1, timeout-1, layout, warn+1, crit-1, shut+1, tz+1, save; "
            "\"new\" — начать новый тред (то же, что Ctrl+N); "
            "\"save\" — сохранить последний ответ в архив (то же, что Ctrl+S); "
+           "\"ota status\" — состояние обновления; \"ota check <файл>\" — вердикт образа без записи; "
+           "\"ota start <файл> yes\" — записать образ (без \"yes\" откажет); "
+           "\"ota releases\" — список релизов с GitHub; \"ota gh <тег> yes\" — скачать релиз и записать; "
+           "\"put begin <файл> <байт> <sha256>\", \"put data <base64>\", \"put end\" — "
+           "положить файл на карту по Serial; "
            "\"help\" — эта подсказка";
+}
+
+OtaArgs parse_ota(const char* line, size_t len)
+{
+    OtaArgs args;
+    if (line == nullptr || len < 3) return args;
+    if (!starts_with_ci(line, len, "ota")) return args;
+
+    size_t start = 3;
+    while (start < len && is_space(line[start]))
+        ++start;
+    const size_t rest = len - start;
+
+    // `ota status` — без пути.
+    if (word_is(line + start, rest, "status")) {
+        args.valid = true;
+        args.start = false;
+        return args;
+    }
+
+    // `ota releases` — тоже без аргументов: список релизов у сервера.
+    if (word_is(line + start, rest, "releases")) {
+        args.valid = true;
+        args.start = false;
+        return args;
+    }
+
+    // `ota gh <тег> [yes]` — взять релиз с GitHub. Форма та же, что у `start`:
+    // без `yes` записи нет, потому что это тоже запись во флеш.
+    if (rest >= 2 && starts_with_ci(line + start, rest, "gh") && (rest == 2 || is_space(line[start + 2]))) {
+        size_t p = start + 2;
+        while (p < len && is_space(line[p]))
+            ++p;
+        if (p >= len) return args;
+
+        const size_t tag_start = p;
+        while (p < len && !is_space(line[p]))
+            ++p;
+        if (p == tag_start) return args;
+
+        args.valid = true;
+        args.start = true;
+        args.github = true;
+        args.path = line + tag_start;
+        args.path_len = p - tag_start;
+
+        while (p < len && is_space(line[p]))
+            ++p;
+        if (p < len) {
+            if (word_is(line + p, len - p, "yes")) {
+                args.confirmed = true;
+            } else {
+                args.valid = false;
+            }
+        }
+        return args;
+    }
+
+    // Дальше — `check <файл>` или `start <файл> [yes]`.
+    bool is_check = false;
+    if (rest >= 5 && starts_with_ci(line + start, rest, "check") && (rest == 5 || is_space(line[start + 5]))) {
+        is_check = true;
+        start += 5;
+    } else if (rest >= 5 && starts_with_ci(line + start, rest, "start") && (rest == 5 || is_space(line[start + 5]))) {
+        is_check = false;
+        start += 5;
+    } else {
+        return args;
+    }
+
+    while (start < len && is_space(line[start]))
+        ++start;
+    if (start >= len) return args;
+
+    const size_t path_start = start;
+    while (start < len && !is_space(line[start]))
+        ++start;
+    const size_t path_len = start - path_start;
+    if (path_len == 0) return args;
+
+    args.valid = true;
+    args.start = !is_check;
+    args.path = line + path_start;
+    args.path_len = path_len;
+
+    // Третье слово у `start` — подтверждение. У `check` его быть не должно:
+    // «check file yes» — скорее опечатка, чем намерение, и молча проверять
+    // вместо записи было бы сюрпризом не в ту сторону.
+    while (start < len && is_space(line[start]))
+        ++start;
+    if (start < len) {
+        if (args.start && word_is(line + start, len - start, "yes")) {
+            args.confirmed = true;
+        } else {
+            args.valid = false;
+        }
+    }
+
+    return args;
+}
+
+PutArgs parse_put(const char* line, size_t len)
+{
+    PutArgs args;
+    if (line == nullptr || len < 3) return args;
+    if (!starts_with_ci(line, len, "put")) return args;
+    if (len > 3 && !is_space(line[3])) return args;
+
+    size_t i = 3;
+    while (i < len && is_space(line[i]))
+        ++i;
+    if (i >= len) return args;
+
+    const size_t word_start = i;
+    while (i < len && !is_space(line[i]))
+        ++i;
+    const size_t word_len = i - word_start;
+
+    if (word_is(line + word_start, word_len, "end")) {
+        // `put end` без аргументов: лишнее слово — опечатка, и принимать её
+        // молча значило бы закончить приём не тогда, когда человек думал.
+        while (i < len && is_space(line[i]))
+            ++i;
+        if (i != len) return args;
+        args.valid = true;
+        args.step = PutArgs::Step::End;
+        return args;
+    }
+
+    if (word_is(line + word_start, word_len, "data")) {
+        while (i < len && is_space(line[i]))
+            ++i;
+        if (i >= len) return args;
+        args.data = line + i;
+        args.data_len = len - i;
+        args.valid = true;
+        args.step = PutArgs::Step::Data;
+        return args;
+    }
+
+    if (!word_is(line + word_start, word_len, "begin")) return args;
+
+    // `put begin <путь> <байт> <sha256>` — ровно три аргумента.
+    while (i < len && is_space(line[i]))
+        ++i;
+    if (i >= len) return args;
+
+    const size_t path_start = i;
+    while (i < len && !is_space(line[i]))
+        ++i;
+    if (i == path_start) return args;
+    args.path = line + path_start;
+    args.path_len = i - path_start;
+
+    while (i < len && is_space(line[i]))
+        ++i;
+    if (i >= len) return args;
+
+    // Размер: только цифры. `strtoul` разбирает знак и мусор по-своему, а нам
+    // нужен отказ на «-1» и «12abc».
+    size_t total = 0;
+    size_t digits = 0;
+    while (i < len && line[i] >= '0' && line[i] <= '9') {
+        const size_t next = total * 10 + static_cast<size_t>(line[i] - '0');
+        if (next < total) return args;  // переполнение
+        total = next;
+        ++i;
+        ++digits;
+    }
+    if (digits == 0) return args;
+    if (i < len && !is_space(line[i])) return args;
+    args.total = total;
+
+    while (i < len && is_space(line[i]))
+        ++i;
+    if (i >= len) return args;
+
+    const size_t sha_start = i;
+    while (i < len && !is_space(line[i]))
+        ++i;
+    const size_t sha_len = i - sha_start;
+    if (sha_len != 64) return args;  // SHA-256 — ровно 64 hex-символа
+    for (size_t k = sha_start; k < sha_start + sha_len; ++k) {
+        const char c = line[k];
+        const bool hex = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
+        if (!hex) return args;
+    }
+    args.sha256 = line + sha_start;
+    args.sha256_len = sha_len;
+
+    // Лишнее слово после хеша — опечатка: молча принять её значило бы начать
+    // приём с не тем, что человек написал.
+    while (i < len && is_space(line[i]))
+        ++i;
+    if (i != len) return args;
+
+    args.valid = true;
+    args.step = PutArgs::Step::Begin;
+    return args;
 }
 
 Screen parse_screen(const char* name, size_t len)
@@ -216,6 +450,7 @@ Screen parse_screen(const char* name, size_t len)
     if (word_is(name, len, "diag") || word_is(name, len, "диагностика")) return Screen::Diag;
     if (word_is(name, len, "about") || word_is(name, len, "о-программе")) return Screen::About;
     if (word_is(name, len, "settings") || word_is(name, len, "параметры")) return Screen::Settings;
+    if (word_is(name, len, "ota") || word_is(name, len, "обновление")) return Screen::Ota;
     return Screen::None;
 }
 

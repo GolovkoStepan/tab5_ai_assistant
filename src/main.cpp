@@ -15,6 +15,7 @@
 
 #include <M5Unified.h>
 #include <SD_MMC.h>
+#include <esp_ota_ops.h>
 #include <stdarg.h>
 #include <string.h>
 #include <time.h>
@@ -24,7 +25,11 @@
 #include "hw/chat_store.h"
 #include "hw/clock.h"
 #include "hw/doc_store.h"
+#include "hw/file_receiver.h"
 #include "hw/keyboard.h"
+#include "hw/ota.h"
+#include "hw/ota_verify.h"
+#include "hw/release_client.h"
 #include "hw/settings_store.h"
 #include "hw/wifi.h"
 #include "ui/about_screen.h"
@@ -34,6 +39,7 @@
 #include "ui/draw.h"
 #include "ui/help_screen.h"
 #include "ui/notes_screen.h"
+#include "ui/ota_screen.h"
 #include "ui/splash.h"
 #include "ui/threads_screen.h"
 #include "ui/tray.h"
@@ -43,6 +49,7 @@
 #include "util/device_settings.h"
 #include "util/format.h"
 #include "util/power_guard.h"
+#include "util/releases.h"
 #include "util/serial_cmd.h"
 #include "util/tray_state.h"
 #include "version.h"
@@ -61,6 +68,13 @@ ui::ThreadsScreen g_threads_screen;
 ui::NotesScreen g_notes_screen;
 ui::HelpScreen g_help_screen;
 ui::AboutScreen g_about_screen;
+ui::OtaScreen g_ota_screen;
+hw::OtaVerify g_ota_verify;
+hw::OtaUpdater g_ota_updater;
+
+/// Приём файла на карту по Serial (`put`). Нужен приёмке OTA: карта внутри
+/// устройства, и положить на неё образ иначе нечем.
+hw::FileReceiver g_receiver;
 
 /// Какой экран сейчас на дисплее.
 ///
@@ -77,6 +91,7 @@ enum class Screen : uint8_t {
     DeviceSettings,
     Help,
     About,
+    Ota,
 };
 Screen g_screen = Screen::Chat;
 
@@ -88,6 +103,55 @@ Screen g_help_return = Screen::Chat;
 /// открывается и из меню, и по Ctrl+I. Из меню Esc должен вернуть в меню (как
 /// у остальных его пунктов), а по Ctrl+I — туда, где человек работал.
 Screen g_about_return = Screen::Chat;
+
+/// Откуда открыли «Обновление» (Ctrl+U). Esc возвращает туда, где человек
+/// работал, а не всегда в чат: из архива возврат в чат читался бы как потеря
+/// места.
+Screen g_ota_return = Screen::Chat;
+
+/// Файл или адрес, выбранный для обновления.
+///
+/// Живёт в main, а не в экране: экран не знает ни про SD, ни про сеть, и
+/// выбирает источник не он. Сейчас выбирается `ota check`/`ota start` по
+/// Serial; на экране — последний выбранный, а если ничего не выбирали, то имя
+/// по умолчанию `/firmware.bin` (самое частое: файл кладут в корень карты).
+char g_ota_path[200] = "/firmware.bin";
+
+/// Чем кончилась последняя проверка: нужен ли вердикт для разрешения записи.
+bool g_ota_verdict_ok = false;
+
+/// Список релизов с GitHub.
+///
+/// Живёт в main: `ui::OtaScreen::View` держит на него указатель, а не копию
+/// (~21 КБ). Переживает смену фаз и нажатия, пока список не перечитают.
+github::List g_releases;
+
+/// Список загружен хотя бы раз — чтобы не перезапрашивать при каждом входе
+/// на экран. Обновление — по Ctrl+H, осознанно: лимит GitHub без ключа —
+/// 60 запросов в час, и «сам обновлюсь» съело бы его за час висевшего экрана.
+bool g_releases_loaded = false;
+
+/// Список надо прочитать в ближайшем кадре.
+///
+/// Отдельный флаг, а не вызов из `switch_screen`: чтение идёт по сети и
+/// занимает секунды, а `switch_screen` не должен останавливать кадр на середине
+/// перехода — экран успел бы показать пустые строки, клавиатура не отвечала бы,
+/// и это выглядело бы как зависание.
+bool g_releases_wanted = false;
+
+/// Скачиваемый релиз: адрес и хеш из ответа API.
+///
+/// Адрес копируется, потому что `github::List` может быть перезаписан
+/// следующим запросом, пока идёт запись.
+char g_release_url[github::kMaxUrlLen] = {};
+char g_release_sha256[github::kHashLen + 1] = {};
+char g_release_tag[github::kMaxTagLen] = {};
+
+/// Момент, когда образ можно подтверждать. 0 — не ждём.
+unsigned long g_ota_confirm_at_ms = 0;
+
+/// Образ уже подтверждён в этой загрузке (чтобы не подтверждать дважды).
+bool g_ota_confirm_done = false;
 
 namespace {
 
@@ -571,6 +635,19 @@ namespace {
 /// секунду не показывать пустые строки.
 ui::AboutScreen::Info build_about_info();
 
+/// Собрать снимок для экрана обновления. Объявлено по той же причине: вход в
+/// экран сразу передаёт ему состояние, а не оставляет пустые строки.
+ui::OtaScreen::View build_ota_view();
+
+/// Собрать строку состояния списка релизов. Объявлено до switch_screen: вход
+/// на экран обновления сразу передаёт снимок, а не оставляет пустую строку.
+void set_release_note(ui::OtaScreen::View& v);
+
+/// Прочитать список релизов с GitHub и показать его. Объявлено до
+/// `switch_screen` и `loop`: флаг «прочитать» ставится при входе на экран, а
+/// читается в кадре.
+void load_releases();
+
 /// Применить параметры устройства к железу. Объявлено до switch_screen:
 /// выход с экрана «Параметры» без сохранения зовёт её же, чтобы вернуть
 /// яркость и раскладку к тому, что лежит в файле.
@@ -611,6 +688,7 @@ void switch_screen(Screen next)
     case Screen::Help: break;
     case Screen::Diagnostic: break;
     case Screen::About: break;
+    case Screen::Ota: break;
     }
 
     g_screen = next;
@@ -633,6 +711,27 @@ void switch_screen(Screen next)
         g_about_screen.set_info(build_about_info());
         g_about_screen.onEnter();
         break;
+    case Screen::Ota: {
+        // Экран открывается на вкладке «С GitHub»: выбор версии — то, ради
+        // чего на него заходят, а «с карты» остаётся для особых случаев.
+        // Список читается при первом входе, дальше — по Ctrl+H.
+        ui::OtaScreen::View v = build_ota_view();
+        v.tab = ui::OtaScreen::Tab::Github;
+        v.releases = &g_releases;
+        if (g_releases_loaded) {
+            v.phase = ui::OtaScreen::Phase::List;
+            set_release_note(v);
+        } else {
+            v.phase = ui::OtaScreen::Phase::Idle;
+            snprintf(v.list_note, sizeof(v.list_note), "%s", "читаю список с GitHub…");
+            // Сеть — не здесь: см. `g_releases_wanted`. Флаг ставится при входе
+            // на экран, читается в `loop()`.
+            g_releases_wanted = true;
+        }
+        g_ota_screen.set_view(v);
+        g_ota_screen.onEnter();
+        break;
+    }
     }
 }
 
@@ -965,6 +1064,422 @@ ui::AboutScreen::Info build_about_info()
     return info;
 }
 
+/// Собрать снимок для экрана обновления.
+///
+/// Фаза и тексты собираются из состояния main: экран не знает, идёт ли запись
+/// и что сказал `hw::OtaUpdater`.
+ui::OtaScreen::View build_ota_view()
+{
+    ui::OtaScreen::View v;
+    // Вкладку и список сохраняем из текущего состояния: снимок собирается при
+    // каждой смене фазы, а не только при входе на экран, и сброс вкладки в
+    // «С карты» выкинул бы человека из списка после каждой проверки.
+    const ui::OtaScreen::View& cur = g_ota_screen.view();
+    v.tab = cur.tab;
+    v.releases = cur.releases != nullptr ? cur.releases : &g_releases;
+    v.selected = cur.selected;
+    v.scroll = cur.scroll;
+    if (cur.list_note[0] != '\0') snprintf(v.list_note, sizeof(v.list_note), "%s", cur.list_note);
+
+    snprintf(v.current_version, sizeof(v.current_version), "v%s", APP_VERSION);
+    snprintf(v.source, sizeof(v.source), "%s", g_ota_path);
+    // Слот записи берём у SDK: он сам знает, какой из двух сейчас свободен.
+    const esp_partition_t* next = esp_ota_get_next_update_partition(nullptr);
+    if (next != nullptr) {
+        snprintf(v.target, sizeof(v.target), "%s @ 0x%06X", next->label, static_cast<unsigned>(next->address));
+    } else {
+        snprintf(v.target, sizeof(v.target), "%s", "нет свободного слота");
+    }
+    return v;
+}
+
+/// Выполнить просьбу экрана обновления.
+///
+/// Проверка и запись — здесь, а не в экране: экран не знает ни про SD, ни про
+/// сеть, ни про флеш. Он только сообщает, что человек нажал.
+///
+/// Запись блокирующая и может идти минуты. Это осознанно: во время записи
+/// нельзя ни отвечать в чат, ни сохранять тред — а неблокирующая запись во
+/// флеш потребовала бы держать открытыми источник, `Update` и состояние между
+/// кадрами, то есть намного больше кода и памяти, чем стоит удобство. Экран
+/// показывает прогресс до и после, но кадры между порциями не рисуются.
+/// Печать прогресса записи по Serial.
+///
+/// Каждые 5 % вместо каждой порции: 4 КБ — это ~700 сообщений на образ
+/// 2.96 МиБ, и порт захлебнулся бы строками, среди которых не видно итога.
+void ota_progress_to_serial(size_t written, size_t total, void* user)
+{
+    (void)user;
+
+    // Экран — на каждой порции: полоса должна двигаться, иначе трёхминутная
+    // запись выглядит зависшей. Это дешёвая операция: перерисовывается только
+    // сама полоса (`OtaScreen::draw`), а не кадр целиком.
+    if (g_screen == Screen::Ota) {
+        ui::OtaScreen::View v = g_ota_screen.view();
+        if (v.phase == ui::OtaScreen::Phase::Writing || v.phase == ui::OtaScreen::Phase::Downloading) {
+            v.written = written;
+            if (total > 0) v.total = total;
+            g_ota_screen.set_view(v);
+            g_ota_screen.draw();
+        }
+    }
+
+    if (total == 0) return;
+    const size_t pct = (written * 100) / total;
+    if (pct % 5 != 0) return;
+    // Повтор на том же проценте — не печатаем: порции не всегда делятся так,
+    // чтобы 5 % приходились на одну.
+    static size_t last_pct = 101;
+    if (pct == last_pct) return;
+    last_pct = pct;
+    if (pct == 100) last_pct = 101;  // следующая запись начнёт заново
+    Serial.printf("Serial: записано %u %%\n", static_cast<unsigned>(pct));
+}
+
+/// Собрать строку состояния списка релизов.
+///
+/// Числа, а не «есть обновления»: человек с платой в руках видит, что список
+/// дошёл целиком, и отличает «один пригодный» от «список не разобрался».
+///
+/// Сама сборка — в `github::list_note`: подпись несёт причину отказа целиком, и
+/// её обрезку надо видеть в тесте, а не глазами на плате (там она уже была —
+/// «не для обновления с устро»). Здесь только вывод.
+void set_release_note(ui::OtaScreen::View& v)
+{
+    bool truncated = false;
+    github::list_note(g_releases, v.list_note, sizeof(v.list_note), &truncated);
+    // Обрезка значит, что буфер экрана меньше, чем нужно подписи. Молчать об
+    // этом нельзя: человек прочитает обрубок как обычную фразу.
+    if (truncated) Serial.println("Serial: подпись списка не влезла в буфер — увеличьте View::list_note");
+}
+
+/// Запросить список релизов с GitHub и показать его.
+///
+/// Отдельная функция, а не ветка в `handle_ota_request`: список читается и с
+/// экрана, и по Serial, и это заметно больше кода, чем остальные запросы.
+void load_releases()
+{
+    ui::OtaScreen::View v = build_ota_view();
+    v.tab = ui::OtaScreen::Tab::Github;
+    v.phase = ui::OtaScreen::Phase::Loading;
+    v.source[0] = '\0';
+    v.verdict[0] = '\0';
+    v.warning[0] = '\0';
+    snprintf(v.list_note, sizeof(v.list_note), "%s", "читаю список с GitHub…");
+    v.releases = &g_releases;
+    g_ota_screen.set_view(v);
+    g_ota_screen.invalidate();
+    g_ota_screen.draw();
+
+    Serial.printf("Serial: запрашиваю список релизов…\n");
+
+    hw::ReleaseClient client;
+    char err[160] = {};
+    // Токена нет: репозиторий публичный, а ключ в NVS ради списка релизов —
+    // лишний секрет, который придётся вводить с клавиатуры. 60 запросов в час
+    // хватает с запасом: список читается один раз и по Ctrl+H.
+    const bool ok = client.fetch(cfg::kReleasesUrl, nullptr, g_releases, err, sizeof(err), nullptr, nullptr);
+
+    v = build_ota_view();
+    v.tab = ui::OtaScreen::Tab::Github;
+    v.releases = &g_releases;
+    v.selected = 0;
+    v.scroll = 0;
+    v.source[0] = '\0';
+
+    if (!ok) {
+        v.phase = ui::OtaScreen::Phase::Failed;
+        snprintf(v.verdict, sizeof(v.verdict), "%s", err);
+        snprintf(v.list_note, sizeof(v.list_note), "%s", "список не получен");
+        g_releases = github::List{};
+        g_ota_screen.set_view(v);
+        g_ota_screen.invalidate();
+        g_ota_screen.draw();
+        Serial.printf("Serial: список релизов не получен — %s\n", err);
+        return;
+    }
+
+    g_releases_loaded = true;
+    v.phase = ui::OtaScreen::Phase::List;
+    set_release_note(v);
+
+    // Выбор — первая строка: список уже содержит только пригодные релизы, и
+    // порядок в нём — от новых к старым, то есть первая и есть самая свежая.
+    v.selected = 0;
+    v.scroll = 0;
+
+    g_ota_screen.set_view(v);
+    g_ota_screen.invalidate();
+    g_ota_screen.draw();
+
+    Serial.printf("Serial: версий для записи %u%s\n", static_cast<unsigned>(g_releases.count),
+        g_releases.dropped > 0 ? ", список урезан" : "");
+    // Подпись печатаем целиком: вся история с обрезкой была про неё, и глазами
+    // на экране «строка кончилась» не отличить от «строка не влезла в буфер».
+    Serial.printf("Serial: подпись списка: %s\n", v.list_note);
+    if (g_releases.skipped > 0) {
+        Serial.printf("Serial: отброшено непригодных %u, самый свежий %s — %s\n",
+            static_cast<unsigned>(g_releases.skipped), g_releases.latest_tag, g_releases.latest_reason);
+    }
+    for (size_t i = 0; i < g_releases.count; ++i) {
+        const github::Release& r = g_releases.items[i];
+        Serial.printf("Serial:   %s %s · %u байт · %s\n", r.tag, r.date, static_cast<unsigned>(r.size),
+            r.sha256[0] != '\0' ? "sha256 есть" : "без sha256");
+    }
+}
+
+/// Скачать выбранный релиз прямо в неактивный слот.
+///
+/// Хеш берётся из ответа API (`digest`), а не из файла рядом: GitHub отдаёт
+/// SHA-256 до скачивания, поэтому `Update.setSHA256` получает его ещё до
+/// первой записи — и битый образ отвергается на `end()`, не переключив раздел.
+void download_selected_release()
+{
+    const ui::OtaScreen::View& cur = g_ota_screen.view();
+    if (cur.releases == nullptr || cur.selected >= cur.releases->count) return;
+
+    const github::Release& r = cur.releases->items[cur.selected];
+    // В списке только пригодные релизы, поэтому проверка выглядит лишней. Она
+    // здесь не зря: список приходит из `github::parse`, а правило «что годится»
+    // там меняется вместе с `kMinVersion`. Строка, проскочившая мимо правила,
+    // должна упереться здесь, а не уйти в запись.
+    if (!r.usable) {
+        Serial.printf("Serial: %s не годится — %s\n", r.tag, r.reason);
+        return;
+    }
+
+    snprintf(g_release_url, sizeof(g_release_url), "%s", r.url);
+    snprintf(g_release_sha256, sizeof(g_release_sha256), "%s", r.sha256);
+    snprintf(g_release_tag, sizeof(g_release_tag), "%s", r.tag);
+
+    ui::OtaScreen::View v = build_ota_view();
+    v.tab = ui::OtaScreen::Tab::Github;
+    v.phase = ui::OtaScreen::Phase::Downloading;
+    v.releases = &g_releases;
+    v.selected = cur.selected;
+    v.scroll = cur.scroll;
+    snprintf(v.source, sizeof(v.source), "%s", g_release_tag);
+    snprintf(v.verdict, sizeof(v.verdict), "%s", "скачиваю и пишу в свободный слот");
+    v.written = 0;
+    v.total = r.size;
+    g_ota_screen.set_view(v);
+    g_ota_screen.invalidate();
+    g_ota_screen.draw();
+
+    Serial.printf("Serial: скачиваю %s (%u байт, sha256 %s)\n", g_release_tag, static_cast<unsigned>(r.size),
+        g_release_sha256[0] != '\0' ? "есть" : "нет");
+
+    hw::OtaReport report;
+    const bool ok = g_ota_updater.write(hw::OtaSource::Http, g_release_url,
+        g_release_sha256[0] != '\0' ? g_release_sha256 : nullptr, report, ota_progress_to_serial, nullptr);
+
+    v = build_ota_view();
+    v.tab = ui::OtaScreen::Tab::Github;
+    v.phase = ok ? ui::OtaScreen::Phase::Written : ui::OtaScreen::Phase::Failed;
+    v.releases = &g_releases;
+    v.selected = cur.selected;
+    v.scroll = cur.scroll;
+    snprintf(v.source, sizeof(v.source), "%s", g_release_tag);
+    snprintf(v.verdict, sizeof(v.verdict), "%s", report.text);
+    v.written = report.written;
+    v.total = report.total;
+    g_ota_screen.set_view(v);
+    g_ota_screen.invalidate();
+    g_ota_screen.draw();
+
+    Serial.printf("Serial: ota download — %s (%s), %u байт\n", ok ? "записан" : "отказ", report.text,
+        static_cast<unsigned>(report.written));
+    if (ok) Serial.println("Serial: R — перезагрузиться в записанную прошивку");
+}
+
+void handle_ota_request(ui::OtaScreen::Request req)
+{
+    if (req == ui::OtaScreen::Request::None) return;
+
+    if (req == ui::OtaScreen::Request::Close) {
+        switch_screen(g_ota_return);
+        return;
+    }
+
+    if (req == ui::OtaScreen::Request::Reboot) {
+        Serial.println("Serial: перезагрузка в записанную прошивку");
+        Serial.flush();
+        ESP.restart();
+        return;
+    }
+
+    // Список релизов и работа с ним — до выбора источника: у списка источник
+    // не «путь на карте или адрес», а ответ API, и общий разбор схемы ниже к
+    // нему не относится.
+    if (req == ui::OtaScreen::Request::LoadReleases) {
+        g_releases_wanted = false;
+        load_releases();
+        return;
+    }
+
+    if (req == ui::OtaScreen::Request::SelectRelease) {
+        // Строку выбрали — показать её источник в списке. Вердикт сбрасывается:
+        // он относился к другому образу, и оставлять его значило бы показывать
+        // «проверен» над файлом, который не проверяли.
+        ui::OtaScreen::View v = g_ota_screen.view();
+        if (v.releases != nullptr && v.selected < v.releases->count) {
+            snprintf(v.source, sizeof(v.source), "%s", v.releases->items[v.selected].tag);
+        }
+        v.verdict[0] = '\0';
+        v.warning[0] = '\0';
+        set_release_note(v);
+        g_ota_screen.set_view(v);
+        // Без `invalidate()`: экран сам перекрасит две строки, между которыми
+        // переехал выбор. Полная отрисовка здесь заливала экран чёрным на
+        // каждую стрелку — это и было мерцание при `↑↓` (29.11.2026).
+        g_ota_screen.draw();
+        return;
+    }
+
+    if (req == ui::OtaScreen::Request::DownloadRelease) {
+        download_selected_release();
+        return;
+    }
+
+    if (req == ui::OtaScreen::Request::SwitchTab) {
+        ui::OtaScreen::View v = g_ota_screen.view();
+        v.tab = v.tab == ui::OtaScreen::Tab::Github ? ui::OtaScreen::Tab::Local : ui::OtaScreen::Tab::Github;
+        v.verdict[0] = '\0';
+        v.warning[0] = '\0';
+        v.source[0] = '\0';
+        if (v.tab == ui::OtaScreen::Tab::Github) {
+            v.releases = &g_releases;
+            v.phase = g_releases_loaded ? ui::OtaScreen::Phase::List : ui::OtaScreen::Phase::Idle;
+            if (g_releases_loaded) {
+                set_release_note(v);
+            } else {
+                // Возврат на вкладку GitHub до первого чтения — это тоже
+                // «покажи список»: иначе человек видел бы пустоту с прошлой
+                // строкой состояния.
+                snprintf(v.list_note, sizeof(v.list_note), "%s", "читаю список с GitHub…");
+                g_releases_wanted = true;
+            }
+        } else {
+            v.phase = ui::OtaScreen::Phase::Idle;
+        }
+        g_ota_screen.set_view(v);
+        g_ota_screen.invalidate();
+        g_ota_screen.draw();
+        return;
+    }
+
+    // Источник определяем по схеме, а не только по `https://`: адрес с
+    // `http://` — тоже сеть, и отказ «обновление только по HTTPS» должен
+    // приходить от сетевого пути, а не «файл не найден» от SD. Найдено на
+    // плате 29.11.2026: `ota check http://…` искал файл на карте.
+    const bool net = strncmp(g_ota_path, "https://", 8) == 0 || strncmp(g_ota_path, "http://", 7) == 0;
+    const hw::OtaSource source = net ? hw::OtaSource::Http : hw::OtaSource::Sd;
+
+    if (req == ui::OtaScreen::Request::Check) {
+        Serial.printf("Serial: проверяю образ %s…\n", g_ota_path);
+
+        ui::OtaScreen::View v = build_ota_view();
+        v.phase = ui::OtaScreen::Phase::Checking;
+        g_ota_screen.set_view(v);
+        g_ota_screen.draw();
+
+        hw::OtaReport report;
+        const bool ok = g_ota_updater.check(source, g_ota_path, report);
+
+        v = build_ota_view();
+        v.phase = ok ? ui::OtaScreen::Phase::Verdict : ui::OtaScreen::Phase::Failed;
+        snprintf(v.verdict, sizeof(v.verdict), "%s", report.text);
+        if (ok) {
+            // «Не новее» — не отказ, но и не то, что стоит проглатывать:
+            // запись той же версии перезагрузит плату ради ничего.
+            //
+            // Оговорка о хеше — в конец очереди: версия решает, писать ли
+            // вообще, а хеш — как именно проверять. Две оговорки в одну строку
+            // не влезают, поэтому показывается более важная; полная картина
+            // уходит в Serial.
+            if (report.version_unknown) {
+                snprintf(v.warning, sizeof(v.warning), "%s", "версию сравнить не удалось — решайте сами");
+            } else if (!report.newer) {
+                snprintf(v.warning, sizeof(v.warning), "%s", "версия не новее установленной");
+            } else if (!report.hash_found) {
+                snprintf(v.warning, sizeof(v.warning), "%s", "рядом нет .sha256 — целостность не проверить");
+            }
+        }
+        g_ota_screen.set_view(v);
+        g_ota_screen.invalidate();
+        g_ota_screen.draw();
+
+        g_ota_verdict_ok = ok;
+        // Предупреждение печатается и в Serial: `ota check` подаёт скрипт
+        // приёмки, и «принят» без оговорки о версии он прочитал бы как
+        // «новее установленной». На экране эта строка есть, а по Serial её
+        // не было — и С11 часть 1 на образе старой версии прошла бы молча.
+        //
+        // Хеш печатается отдельно и всегда: по нему видно, будет ли проверка
+        // целостности, а короткая строка предупреждения о хеше уступает место
+        // более важной оговорке о версии.
+        Serial.printf("Serial: ota check — %s (%s)%s%s\n", ok ? "принят" : "отказ", report.text,
+            v.warning[0] != '\0' ? " — " : "", v.warning);
+        if (ok) {
+            Serial.printf("Serial: ota hash — %s\n", report.hash_found
+                                                         ? "есть .sha256, целостность будет проверена"
+                                                         : "рядом нет .sha256: целостность проверять нечем");
+        }
+        return;
+    }
+
+    if (req == ui::OtaScreen::Request::Write) {
+        // Второе подтверждение — уже на уровне экрана: Ctrl+S нажимается из
+        // вердикта, а вердикт есть только после проверки.
+        if (!g_ota_verdict_ok) {
+            // Отказ виден и на экране, и в Serial: команду по Serial подаёт
+            // скрипт приёмки, и молчание он прочитал бы как «запись идёт».
+            const char* text = "сначала проверьте образ (Enter или ota check)";
+            g_ota_screen.set_view([&] {
+                ui::OtaScreen::View v = build_ota_view();
+                v.phase = ui::OtaScreen::Phase::Failed;
+                snprintf(v.verdict, sizeof(v.verdict), "%s", text);
+                return v;
+            }());
+            g_ota_screen.invalidate();
+            g_ota_screen.draw();
+            Serial.printf("Serial: запись не начата — %s\n", text);
+            return;
+        }
+
+        Serial.printf("Serial: записываю образ %s…\n", g_ota_path);
+
+        ui::OtaScreen::View v = build_ota_view();
+        v.phase = ui::OtaScreen::Phase::Writing;
+        snprintf(v.verdict, sizeof(v.verdict), "%s", "проверен, пишу в свободный слот");
+        g_ota_screen.set_view(v);
+        g_ota_screen.invalidate();
+        g_ota_screen.draw();
+
+        hw::OtaReport report;
+        // SHA-256 берётся из файла `.sha256` рядом с образом — его `hw::ota`
+        // ищет сам. Так `Ctrl+U` и команда по Serial проверяют целостность
+        // без отдельного поля: владелец кладёт два файла, и этого достаточно.
+        //
+        // Прогресс идёт и в Serial: запись занимает минуты, и скрипт приёмки
+        // должен видеть, что плата жива, а не гадать по тишине.
+        const bool ok = g_ota_updater.write(source, g_ota_path, nullptr, report, ota_progress_to_serial, nullptr);
+
+        v = build_ota_view();
+        v.phase = ok ? ui::OtaScreen::Phase::Written : ui::OtaScreen::Phase::Failed;
+        snprintf(v.verdict, sizeof(v.verdict), "%s", report.text);
+        v.written = report.written;
+        v.total = report.total;
+        g_ota_screen.set_view(v);
+        g_ota_screen.invalidate();
+        g_ota_screen.draw();
+
+        Serial.printf("Serial: ota write — %s (%s), %u байт\n", ok ? "записан" : "отказ", report.text,
+            static_cast<unsigned>(report.written));
+        return;
+    }
+}
+
 /// Обновить снимок экрана «О программе» раз в секунду.
 ///
 /// Отдельно от update_tray(), хотя частота та же: снимок нужен, только когда
@@ -1096,11 +1611,90 @@ void setup()
     auto m5cfg = M5.config();
     M5.begin(m5cfg);
 
+    // Буфер приёма больше стандартных 256 байт: при `put` по линии идут
+    // строки по ~970 байт, и с малым буфером драйвер терял бы хвост, пока
+    // loop() занят отрисовкой. 8 КБ — запас на несколько строк.
+    Serial.setRxBufferSize(8192);
     Serial.begin(115200);
     delay(200);
 
     Serial.println();
     Serial.println("=== TAB5 AI Assistant " APP_VERSION " ===");
+    // Слот печатаем в шапке: при приёмке OTA без него «какая прошивка
+    // работает» и «из какого слота» неразличимы, а после отката это первое,
+    // что нужно знать. Стоит ничего не стоит: `esp_ota_get_running_partition`
+    // уже вызывается в `g_ota_verify.begin()`.
+    if (const esp_partition_t* running = esp_ota_get_running_partition(); running != nullptr) {
+        esp_ota_img_states_t st = ESP_OTA_IMG_UNDEFINED;
+        const char* state_name = "?";
+        if (esp_ota_get_state_partition(running, &st) == ESP_OK) {
+            switch (st) {
+            case ESP_OTA_IMG_NEW: state_name = "NEW"; break;
+            case ESP_OTA_IMG_PENDING_VERIFY: state_name = "PENDING_VERIFY"; break;
+            case ESP_OTA_IMG_VALID: state_name = "VALID"; break;
+            case ESP_OTA_IMG_INVALID: state_name = "INVALID"; break;
+            case ESP_OTA_IMG_ABORTED: state_name = "ABORTED"; break;
+            default: state_name = "UNDEFINED"; break;
+            }
+        }
+        Serial.printf("Слот: %s @ 0x%06lX, состояние %s\n", running->label,
+            static_cast<unsigned long>(running->address), state_name);
+    }
+
+    // --- Годность прошивки после OTA (Р-054) ---------------------------------
+    // До всего остального: если новая прошивка уже дважды не подтвердилась,
+    // откатываться надо раньше, чем поднимать SD и Wi-Fi. Иначе человек ждёт
+    // загрузку, потом видит откат — и не понимает, что произошло.
+    //
+    // `begin()` читает счётчик из RTC-памяти: она единственное место, доступное
+    // до `nvs_flash_init()` (см. hw/ota_verify.h).
+    const otaverify::BootAction boot_action = g_ota_verify.begin();
+    switch (boot_action) {
+    case otaverify::BootAction::PendingVerify:
+        Serial.println("OTA: прошивка ждёт подтверждения (первый запуск после обновления)");
+        // Подтверждаем не сразу, а когда экран проживёт N секунд: «образ
+        // загрузился» и «образ работает» — разные вещи, и паника в первые
+        // секунды после старта — обычное дело у нерабочей сборки.
+        g_ota_confirm_at_ms = millis() + otaverify::kVerifyDelayMs;
+        break;
+    case otaverify::BootAction::LastChance: {
+        // Прошлый старт этой версии не подтвердился. Это последняя попытка;
+        // счётчик уже увеличен, и если и она не кончится подтверждением,
+        // следующий старт откатит.
+        Serial.printf("OTA: прошлый запуск не подтвердился — попытка %u из %u\n",
+            static_cast<unsigned>(g_ota_verify.state().boots), static_cast<unsigned>(otaverify::kMaxUnconfirmedBoots));
+        g_ota_confirm_at_ms = millis() + otaverify::kVerifyDelayMs;
+        break;
+    }
+    case otaverify::BootAction::Rollback: {
+        char reason[128];
+        otaverify::rollback_reason(g_ota_verify.state(), reason, sizeof(reason));
+        Serial.printf("OTA: %s\n", reason);
+
+        // На экране — короткая строка перед откатом: перезагрузка происходит
+        // за доли секунды, и без неё человек видит «мигнуло и стало по-старому».
+        M5.Display.fillScreen(TFT_BLACK);
+        M5.Display.setFont(ui::font());
+        M5.Display.setTextColor(TFT_ORANGE, TFT_BLACK);
+        M5.Display.setTextDatum(textdatum_t::top_left);
+        M5.Display.drawString("Прошивка не запустилась — возвращаю прежнюю", 16, 40);
+        M5.Display.drawString(reason, 16, 72);
+        delay(700);
+
+        char err[128];
+        if (!g_ota_verify.rollback_now(err, sizeof(err))) {
+            // Откат не удался — об этом надо сказать честно: дальше только
+            // кабель. Молчать значило бы оставить человека с «ничего не
+            // произошло».
+            Serial.printf("OTA: %s\n", err);
+            M5.Display.setTextColor(TFT_RED, TFT_BLACK);
+            M5.Display.drawString(err, 16, 112);
+            delay(4000);
+        }
+        break;
+    }
+    case otaverify::BootAction::Normal: break;
+    }
 
     // Панель физически 720x1280 (портрет), поэтому ландшафт - это поворот
     // 1 или 3, и они отличаются на 180 градусов. Поворот 1 даёт картинку
@@ -1503,9 +2097,236 @@ void poll_serial_command()
                         switch_screen(Screen::About);
                         break;
                     case serialcmd::Screen::Settings: switch_screen(Screen::DeviceSettings); break;
+                    case serialcmd::Screen::Ota:
+                        if (g_screen != Screen::Ota) g_ota_return = g_screen;
+                        switch_screen(Screen::Ota);
+                        break;
                     case serialcmd::Screen::None: break;
                     }
                     Serial.printf("Serial: экран %s открыт\n", name);
+                    break;
+                }
+                case serialcmd::Kind::PutBegin: {
+                    const serialcmd::PutArgs args = serialcmd::parse_put(line, len);
+                    if (!args.valid || args.path == nullptr) {
+                        Serial.printf("Serial: %s\n", serialcmd::help_text());
+                        break;
+                    }
+                    if (g_receiver.active()) {
+                        // Тихая замена начатого приёма потеряла бы уже
+                        // принятые байты, и хеш в конце не сошёлся бы без
+                        // объяснения. Говорим прямо.
+                        Serial.println("Serial: приём уже идёт — put end или отмена");
+                        break;
+                    }
+                    char put_path[160];
+                    if (args.path_len >= sizeof(put_path)) {
+                        Serial.println("Serial: путь слишком длинный");
+                        break;
+                    }
+                    memcpy(put_path, args.path, args.path_len);
+                    put_path[args.path_len] = '\0';
+
+                    char sha[65];
+                    memcpy(sha, args.sha256, args.sha256_len);
+                    sha[args.sha256_len] = '\0';
+
+                    char err[160];
+                    const hw::PutResult r = g_receiver.begin(put_path, args.total, sha, err, sizeof(err));
+                    if (r != hw::PutResult::Ok) {
+                        Serial.printf("Serial: приём не начат — %s\n", err);
+                        break;
+                    }
+                    Serial.printf("Serial: приём начат — %s, %u байт\n", g_receiver.path(),
+                        static_cast<unsigned>(g_receiver.total()));
+                    break;
+                }
+                case serialcmd::Kind::PutData: {
+                    const serialcmd::PutArgs args = serialcmd::parse_put(line, len);
+                    if (!args.valid || args.data == nullptr) break;
+
+                    char err[160];
+                    const hw::PutResult r = g_receiver.data(args.data, args.data_len, err, sizeof(err));
+                    if (r != hw::PutResult::Ok) {
+                        // На ошибке приём прекращаем целиком: продолжать после
+                        // битой порции — значит гарантированно получить файл,
+                        // который не сойдётся по хешу.
+                        Serial.printf("Serial: приём прерван — %s\n", err);
+                        g_receiver.abort();
+                        break;
+                    }
+                    // Ответ на каждую порцию — это и есть управление потоком:
+                    // скрипт шлёт следующую, только увидев «ok». Без него
+                    // 256-байтный буфер UART терял бы байты на 3 МиБ.
+                    Serial.printf("Serial: put ok %u/%u\n", static_cast<unsigned>(g_receiver.received()),
+                        static_cast<unsigned>(g_receiver.total()));
+                    break;
+                }
+                case serialcmd::Kind::PutEnd: {
+                    char err[200];
+                    const hw::PutResult r = g_receiver.end(err, sizeof(err));
+                    if (r != hw::PutResult::Ok) {
+                        Serial.printf("Serial: приём не удался — %s\n", err);
+                        break;
+                    }
+                    // Файл лёг; заодно выбираем его как источник обновления,
+                    // чтобы `screen ota` и `ota check` работали без лишней
+                    // команды.
+                    snprintf(g_ota_path, sizeof(g_ota_path), "%s", g_receiver.path());
+                    Serial.printf("Serial: приём закончен — %s\n", err);
+                    break;
+                }
+                case serialcmd::Kind::OtaReleases: {
+                    // Список открывается на экране и печатается в Serial:
+                    // приёмка идёт скриптом, и «список есть» должно быть видно
+                    // в логе, а не только на панели.
+                    if (g_screen != Screen::Ota) {
+                        g_ota_return = g_screen;
+                        switch_screen(Screen::Ota);
+                    }
+                    // Вход на экран поставил флаг «прочитать в кадре» — снимаем
+                    // его: читаем прямо сейчас, и второй такой же запрос съел бы
+                    // лимит GitHub впустую (и удвоил бы лог приёмки).
+                    g_releases_wanted = false;
+                    load_releases();
+                    break;
+                }
+
+                case serialcmd::Kind::OtaGh: {
+                    char gh_line[160] = {};
+                    if (len >= sizeof(gh_line)) {
+                        Serial.println("Serial: команда слишком длинная");
+                        break;
+                    }
+                    memcpy(gh_line, line, len);
+                    gh_line[len] = '\0';
+
+                    const serialcmd::OtaArgs a = serialcmd::parse_ota(gh_line, len);
+                    if (!a.valid || !a.github || a.path == nullptr) {
+                        Serial.println("Serial: формат: ota gh <тег> yes");
+                        break;
+                    }
+                    if (!a.confirmed) {
+                        Serial.println("Serial: запись не начата — повторите с подтверждением: ota gh <тег> yes");
+                        break;
+                    }
+
+                    if (g_screen != Screen::Ota) {
+                        g_ota_return = g_screen;
+                        switch_screen(Screen::Ota);
+                    }
+
+                    // Список нужен, чтобы найти адрес и хеш по тегу: сам тег
+                    // не говорит, где лежит файл и какой у него SHA-256.
+                    if (!g_releases_loaded) {
+                        g_releases_wanted = false;
+                        load_releases();
+                    }
+
+                    size_t found = g_releases.count;
+                    for (size_t i = 0; i < g_releases.count; ++i) {
+                        if (g_releases.items[i].tag[0] != '\0' &&
+                            strncmp(g_releases.items[i].tag, a.path, a.path_len) == 0 &&
+                            g_releases.items[i].tag[a.path_len] == '\0') {
+                            found = i;
+                            break;
+                        }
+                    }
+                    if (found >= g_releases.count) {
+                        // Тег мог быть отброшен как непригодный — тогда «не
+                        // найден» соврёт: он найден, просто записать нельзя.
+                        if (g_releases.latest_tag[0] != '\0' && strlen(g_releases.latest_tag) == a.path_len &&
+                            strncmp(g_releases.latest_tag, a.path, a.path_len) == 0) {
+                            Serial.printf(
+                                "Serial: %s записать нельзя — %s\n", g_releases.latest_tag, g_releases.latest_reason);
+                        } else {
+                            Serial.printf(
+                                "Serial: релиз «%.*s» в списке не найден\n", static_cast<int>(a.path_len), a.path);
+                        }
+                        break;
+                    }
+
+                    ui::OtaScreen::View v = g_ota_screen.view();
+                    v.tab = ui::OtaScreen::Tab::Github;
+                    v.releases = &g_releases;
+                    v.selected = found;
+                    v.scroll = found >= v.visible_rows ? found - v.visible_rows + 1 : 0;
+                    g_ota_screen.set_view(v);
+                    download_selected_release();
+                    break;
+                }
+
+                case serialcmd::Kind::OtaStatus: {
+                    // Ничего не меняет: только докладывает. Нужен, чтобы
+                    // приёмочный скрипт мог спросить «что известно», не заходя
+                    // на экран.
+                    Serial.printf("Serial: ota — файл %s\n", g_ota_path);
+                    Serial.printf(
+                        "Serial: установлена v%s, слот для записи: %s\n", APP_VERSION, build_ota_view().target);
+                    if (g_ota_confirm_at_ms != 0) {
+                        Serial.println("Serial: прошивка ждёт подтверждения");
+                    } else if (g_ota_confirm_done) {
+                        Serial.println("Serial: прошивка подтверждена");
+                    }
+                    break;
+                }
+                case serialcmd::Kind::OtaCheck:
+                case serialcmd::Kind::OtaStart: {
+                    char ota_line[256];
+                    if (len >= sizeof(ota_line)) {
+                        Serial.println("Serial: команда ota слишком длинная");
+                        break;
+                    }
+                    memcpy(ota_line, line, len);
+                    ota_line[len] = '\0';
+
+                    const serialcmd::OtaArgs args = serialcmd::parse_ota(ota_line, len);
+                    if (!args.valid || args.path == nullptr) {
+                        Serial.printf("Serial: %s\n", serialcmd::help_text());
+                        break;
+                    }
+                    if (args.start && !args.confirmed) {
+                        // Второе подтверждение обязательно: обновление с
+                        // неверным образом оставляет плату без экрана, и
+                        // случайно набранная строка не должна этого делать.
+                        Serial.println("Serial: запись не начата — повторите с подтверждением: ota start <файл> yes");
+                        break;
+                    }
+
+                    // Запоминаем выбор: экран обновления покажет его же, и
+                    // `screen ota` после команды не выглядит пустым.
+                    if (args.path_len >= sizeof(g_ota_path)) {
+                        Serial.println("Serial: путь слишком длинный");
+                        break;
+                    }
+                    memcpy(g_ota_path, args.path, args.path_len);
+                    g_ota_path[args.path_len] = '\0';
+
+                    // Дальше — обычный путь экрана: одна реализация проверки и
+                    // записи, чтобы поведение по Serial и по Ctrl+U не
+                    // разошлось. Если экран не открыт, всё равно открываем:
+                    // иначе прогресс и вердикт некуда показать.
+                    if (g_screen != Screen::Ota) {
+                        g_ota_return = g_screen;
+                        switch_screen(Screen::Ota);
+                    }
+                    g_ota_screen.set_view(build_ota_view());
+                    g_ota_screen.invalidate();
+
+                    // `ota start` сначала проверяет образ, и только принятый
+                    // пишет. Так же ведёт себя экран: запись без вердикта
+                    // запрещена. Иначе команда `ota start /мусор yes` стирала
+                    // бы слот ради файла, который проверка отвергла бы за
+                    // миллисекунду.
+                    g_ota_verdict_ok = false;
+                    handle_ota_request(ui::OtaScreen::Request::Check);
+
+                    if (!args.start) break;
+                    if (!g_ota_verdict_ok) {
+                        Serial.println("Serial: запись не начата — образ не прошёл проверку");
+                        break;
+                    }
+                    handle_ota_request(ui::OtaScreen::Request::Write);
                     break;
                 }
                 case serialcmd::Kind::Unknown: Serial.println(serialcmd::help_text()); break;
@@ -1530,6 +2351,32 @@ void loop()
     M5.update();
 
     poll_serial_command();
+
+    // --- Подтверждение прошивки после OTA (Р-054) ---------------------------
+    // Подтверждаем, когда экран прожил N секунд: это и есть признак живой
+    // прошивки, а не «загрузилось и повисло». Сеть и API в проверку не входят
+    // намеренно — исправная прошивка может оказаться без сети, и откат
+    // сработал бы на хорошей версии.
+    if (g_ota_confirm_at_ms != 0 && !g_ota_confirm_done && static_cast<long>(millis() - g_ota_confirm_at_ms) >= 0) {
+        g_ota_confirm_done = true;
+        g_ota_confirm_at_ms = 0;
+#if defined(TAB5_NO_CONFIRM)
+        // Сборка для С11 части 2: образ стартует и НЕ подтверждается сам.
+        // Без этого откат не наступает никогда, и главное обещание этапа
+        // осталось бы непроверенным. В `env:tab5` этого кода нет вовсе.
+        Serial.println("OTA: [tab5_noconfirm] подтверждение отключено — ждём отката");
+#else
+        g_ota_verify.confirm();
+        if (g_ota_verify.confirmed()) {
+            Serial.println("OTA: прошивка подтверждена");
+        } else {
+            // Не подтвердили: счётчик в RTC останется, и после перезагрузки
+            // плата попробует откатиться. Это лучше, чем сделать вид, что всё
+            // хорошо, — но в журнал надо сказать прямо.
+            Serial.println("OTA: подтвердить не удалось, после перезагрузки будет откат");
+        }
+#endif
+    }
 
     // --- Подсветка ----------------------------------------------------------
     // До всего остального: экран мог погаснуть по таймауту, и первое нажатие
@@ -1592,7 +2439,7 @@ void loop()
                              strcmp(ev.utf8, "o") == 0 || strcmp(ev.utf8, "щ") == 0 || strcmp(ev.utf8, "d") == 0 ||
                              strcmp(ev.utf8, "в") == 0 || strcmp(ev.utf8, "m") == 0 || strcmp(ev.utf8, "ь") == 0 ||
                              strcmp(ev.utf8, "i") == 0 || strcmp(ev.utf8, "ш") == 0 || strcmp(ev.utf8, "g") == 0 ||
-                             strcmp(ev.utf8, "п") == 0;
+                             strcmp(ev.utf8, "п") == 0 || strcmp(ev.utf8, "u") == 0 || strcmp(ev.utf8, "г") == 0;
             if (nav && g_screen == Screen::Notes && g_notes_screen.has_unsaved_edits()) {
                 g_notes_screen.notice("Есть несохранённые правки — Ctrl+S сохранить · Esc выйти");
                 continue;
@@ -1639,6 +2486,18 @@ void loop()
                 }
                 continue;
             }
+            // Ctrl+U — обновление прошивки. «г» — та же клавиша в ЙЦУКЕН.
+            // «U» от Update, и с Ctrl+G («п», параметры) не путается: в момент
+            // нажатия раскладка одна.
+            if (strcmp(ev.utf8, "u") == 0 || strcmp(ev.utf8, "г") == 0) {
+                if (g_screen == Screen::Ota) {
+                    switch_screen(g_ota_return);
+                } else {
+                    g_ota_return = g_screen;
+                    switch_screen(Screen::Ota);
+                }
+                continue;
+            }
             // Ctrl+M — меню и справка. «ь» — та же клавиша в ЙЦУКЕН.
             //
             // Меню помнит, откуда его открыли: Esc возвращает туда. Уходить
@@ -1669,6 +2528,13 @@ void loop()
         // в рабочий экран после Ctrl+I).
         if (g_screen == Screen::About) {
             if (g_about_screen.onKey(ev)) switch_screen(g_about_return);
+            continue;
+        }
+
+        // Экран обновления: сам решает, что можно нажимать в текущей фазе, а
+        // выполняет просьбу main — у экрана нет ни SD, ни сети, ни флеша.
+        if (g_screen == Screen::Ota) {
+            handle_ota_request(g_ota_screen.onKey(ev));
             continue;
         }
 
@@ -1881,6 +2747,24 @@ void loop()
         return;
     }
 
+    if (g_screen == Screen::Ota) {
+        // На экране нет кнопок: тап по нижней полосе — «назад», остальное
+        // проглатывается. Обновление не то действие, которое делают пальцем
+        // мимоходом.
+        if (td.wasReleased()) handle_ota_request(g_ota_screen.onTouch(td.x, td.y));
+        if (g_ota_screen.dirty()) g_ota_screen.draw();
+
+        // Список релизов читается здесь, а не в `switch_screen`: сеть занимает
+        // секунды, и переход на экран не должен на них останавливаться.
+        if (g_releases_wanted) {
+            g_releases_wanted = false;
+            load_releases();
+        }
+
+        delay(10);
+        return;
+    }
+
     if (g_screen == Screen::Help) {
         // Переход выполняет main: экран помощи не знает про остальные экраны.
         if (td.wasReleased()) g_help_screen.onTouch(td.x, td.y);
@@ -1894,6 +2778,12 @@ void loop()
             case ui::HelpScreen::Target::DeviceSettings: switch_screen(Screen::DeviceSettings); break;
             case ui::HelpScreen::Target::Wifi: switch_screen(Screen::Wifi); break;
             case ui::HelpScreen::Target::Diagnostic: switch_screen(Screen::Diagnostic); break;
+            case ui::HelpScreen::Target::Ota:
+                // Из меню возврат — в меню: Esc с экрана обновления вернёт
+                // туда, откуда его открыли, как у «О программе».
+                g_ota_return = Screen::Help;
+                switch_screen(Screen::Ota);
+                break;
             case ui::HelpScreen::Target::About:
                 // Из меню «О программе» Esc возвращает в меню — как у
                 // остальных пунктов, где Esc ведёт обратно в список. Иначе

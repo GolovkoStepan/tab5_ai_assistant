@@ -97,7 +97,8 @@ void test_feed_stops_at_limit()
     for (size_t i = 0; i <= web::kMaxSources; ++i) {
         char json[256];
         snprintf(json, sizeof(json),
-            R"J({"choices":[{"delta":{"annotations":[{"url_citation":{"url":"https://x.ru/%d"}}]}}]})J", i);
+            R"J({"choices":[{"delta":{"annotations":[{"url_citation":{"url":"https://x.ru/%u"}}]}}]})J",
+            static_cast<unsigned>(i));
         web::feed(json, strlen(json), list);
     }
     TEST_ASSERT_EQUAL_UINT(web::kMaxSources, list.count);
@@ -367,7 +368,10 @@ void test_format_list_fits_all_sources()
     // Ни многоточия, ни обрыва: все десять пунктов на месте.
     TEST_ASSERT_NULL(strstr(out, "\xe2\x80\xa6"));
     TEST_ASSERT_NOT_NULL(strstr(out, "\n10. "));
-    TEST_ASSERT_EQUAL_STRING("\n\nИсточники:", strndup(out, strlen("\n\nИсточники:")));
+    // Сравнение по префиксу без копирования: `strndup` дал бы утечку, и
+    // LeakSanitizer справедливо валит прогон. Ровно этой строки достаточно,
+    // чтобы убедиться, что список начинается как ожидалось.
+    TEST_ASSERT_EQUAL_MEMORY("\n\nИсточники:", out, strlen("\n\nИсточники:"));
     // Запас обязателен: буфер не должен быть «впритык» к худшему случаю.
     TEST_ASSERT_GREATER_THAN((int)len + 100, (int)sizeof(out));
 }

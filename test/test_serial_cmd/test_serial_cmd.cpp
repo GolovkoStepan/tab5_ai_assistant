@@ -432,6 +432,297 @@ void test_parse_save_answer()
     TEST_ASSERT_EQUAL(static_cast<int>(serialcmd::Kind::Unknown), static_cast<int>(kind_of("saveall")));
 }
 
+/// `ota status` — ничего не меняет, только докладывает.
+void test_ota_status()
+{
+    const char* text = nullptr;
+    size_t len = 0;
+    const auto kind = serialcmd::parse("ota status", 10, &text, &len);
+    TEST_ASSERT_EQUAL(static_cast<int>(serialcmd::Kind::OtaStatus), static_cast<int>(kind));
+}
+
+/// `ota check <файл>` — вердикт без записи: этим проходится С11 часть 1.
+void test_ota_check()
+{
+    const char* line = "ota check /firmware.bin";
+    const size_t n = strlen(line);
+    const char* text = nullptr;
+    size_t len = 0;
+    const auto kind = serialcmd::parse(line, n, &text, &len);
+    TEST_ASSERT_EQUAL(static_cast<int>(serialcmd::Kind::OtaCheck), static_cast<int>(kind));
+
+    const serialcmd::OtaArgs args = serialcmd::parse_ota(line, n);
+    TEST_ASSERT_TRUE(args.valid);
+    TEST_ASSERT_FALSE(args.start);
+    TEST_ASSERT_FALSE(args.confirmed);
+    TEST_ASSERT_EQUAL_STRING_LEN("/firmware.bin", args.path, args.path_len);
+}
+
+/// `ota start` без `yes` — отказ: случайно набранная строка не должна
+/// перепрошивать устройство.
+void test_ota_start_requires_yes()
+{
+    const char* line = "ota start /firmware.bin";
+    const size_t n = strlen(line);
+    const serialcmd::OtaArgs args = serialcmd::parse_ota(line, n);
+
+    TEST_ASSERT_TRUE(args.valid);
+    TEST_ASSERT_TRUE(args.start);
+    TEST_ASSERT_FALSE(args.confirmed);
+}
+
+/// `ota start <файл> yes` — запись.
+void test_ota_start_confirmed()
+{
+    const char* line = "ota start /firmware.bin yes";
+    const size_t n = strlen(line);
+    const char* text = nullptr;
+    size_t len = 0;
+    TEST_ASSERT_EQUAL(
+        static_cast<int>(serialcmd::Kind::OtaStart), static_cast<int>(serialcmd::parse(line, n, &text, &len)));
+
+    const serialcmd::OtaArgs args = serialcmd::parse_ota(line, n);
+    TEST_ASSERT_TRUE(args.valid);
+    TEST_ASSERT_TRUE(args.start);
+    TEST_ASSERT_TRUE(args.confirmed);
+    TEST_ASSERT_EQUAL_STRING_LEN("/firmware.bin", args.path, args.path_len);
+}
+
+/// Адрес HTTPS вместо пути — тоже годится: источник различает `hw/ota`.
+void test_ota_check_https()
+{
+    const char* line = "ota check https://example.com/firmware.bin";
+    const size_t n = strlen(line);
+    const serialcmd::OtaArgs args = serialcmd::parse_ota(line, n);
+    TEST_ASSERT_TRUE(args.valid);
+    TEST_ASSERT_EQUAL_STRING_LEN("https://example.com/firmware.bin", args.path, args.path_len);
+}
+
+/// Без аргументов — подсказка, а не «понял как получилось».
+void test_ota_without_args_is_help()
+{
+    const char* text = nullptr;
+    size_t len = 0;
+    TEST_ASSERT_EQUAL(
+        static_cast<int>(serialcmd::Kind::Help), static_cast<int>(serialcmd::parse("ota", 3, &text, &len)));
+    TEST_ASSERT_EQUAL(
+        static_cast<int>(serialcmd::Kind::Help), static_cast<int>(serialcmd::parse("ota check", 9, &text, &len)));
+    TEST_ASSERT_EQUAL(
+        static_cast<int>(serialcmd::Kind::Help), static_cast<int>(serialcmd::parse("ota start", 9, &text, &len)));
+}
+
+/// `check … yes` — опечатка, а не запись: проверять вместо записи было бы
+/// сюрпризом не в ту сторону.
+void test_ota_check_with_yes_is_rejected()
+{
+    const char* line = "ota check /firmware.bin yes";
+    const serialcmd::OtaArgs args = serialcmd::parse_ota(line, strlen(line));
+    TEST_ASSERT_FALSE(args.valid);
+}
+
+/// `ota check` не должен ломать обычный вопрос, начинающийся с «ota».
+void test_ota_prefix_word_is_a_question()
+{
+    const char* text = nullptr;
+    size_t len = 0;
+    const auto kind = serialcmd::parse("ask otarius", 11, &text, &len);
+    TEST_ASSERT_EQUAL(static_cast<int>(serialcmd::Kind::Ask), static_cast<int>(kind));
+    TEST_ASSERT_EQUAL_STRING_LEN("otarius", text, len);
+}
+
+/// `ota releases` — список релизов с GitHub, без аргументов.
+void test_ota_releases()
+{
+    const char* text = nullptr;
+    size_t len = 0;
+    TEST_ASSERT_EQUAL(static_cast<int>(serialcmd::Kind::OtaReleases),
+        static_cast<int>(serialcmd::parse("ota releases", 12, &text, &len)));
+
+    // Регистр любой: команду набирают руками.
+    TEST_ASSERT_EQUAL(static_cast<int>(serialcmd::Kind::OtaReleases),
+        static_cast<int>(serialcmd::parse("OTA Releases", 12, &text, &len)));
+}
+
+/// Подсказка знает про релизы: `ota releases` и `ota gh` — единственные
+/// команды, которыми проверяют сеть и хеш из ответа GitHub без экрана. Без
+/// упоминания в `help` о них не узнать с устройства.
+void test_help_mentions_releases()
+{
+    const char* text = serialcmd::help_text();
+    TEST_ASSERT_NOT_NULL(text);
+    TEST_ASSERT_NOT_NULL(strstr(text, "ota releases"));
+    TEST_ASSERT_NOT_NULL(strstr(text, "ota gh"));
+    // Экран обновления в подсказке `screen` тоже должен быть: его проверяют
+    // скриптом приёмки, и пропажа имени сломала бы прогон молча.
+    TEST_ASSERT_NOT_NULL(strstr(text, "ota"));
+}
+
+/// `ota gh <тег> yes` — скачать релиз. Без `yes` — запись не начинается:
+/// это тоже запись во флеш, и подтверждение у неё такое же.
+void test_ota_gh_requires_yes()
+{
+    const char* line = "ota gh v1.2.0";
+    const size_t n = strlen(line);
+    const serialcmd::OtaArgs args = serialcmd::parse_ota(line, n);
+
+    TEST_ASSERT_TRUE(args.valid);
+    TEST_ASSERT_TRUE(args.github);
+    TEST_ASSERT_TRUE(args.start);
+    TEST_ASSERT_FALSE(args.confirmed);
+    TEST_ASSERT_EQUAL_STRING_LEN("v1.2.0", args.path, args.path_len);
+}
+
+/// `ota gh v1.2.0 yes` — разбор целиком и вид команды.
+void test_ota_gh_confirmed()
+{
+    const char* line = "ota gh v1.2.0 yes";
+    const size_t n = strlen(line);
+    const char* text = nullptr;
+    size_t len = 0;
+    TEST_ASSERT_EQUAL(
+        static_cast<int>(serialcmd::Kind::OtaGh), static_cast<int>(serialcmd::parse(line, n, &text, &len)));
+
+    const serialcmd::OtaArgs args = serialcmd::parse_ota(line, n);
+    TEST_ASSERT_TRUE(args.valid);
+    TEST_ASSERT_TRUE(args.github);
+    TEST_ASSERT_TRUE(args.confirmed);
+    TEST_ASSERT_EQUAL_STRING_LEN("v1.2.0", args.path, args.path_len);
+}
+
+/// `ota gh` без тега — подсказка, а не «как-нибудь».
+void test_ota_gh_without_tag_is_help()
+{
+    const char* text = nullptr;
+    size_t len = 0;
+    TEST_ASSERT_EQUAL(
+        static_cast<int>(serialcmd::Kind::Help), static_cast<int>(serialcmd::parse("ota gh", 6, &text, &len)));
+    // А `ota gh yes` разбирается как тег «yes» без подтверждения: доказать,
+    // что человек имел в виду «забыл тег», нечем. Дальше его остановит
+    // отсутствие `yes`, и ответ будет «повторите с подтверждением».
+    const serialcmd::OtaArgs args = serialcmd::parse_ota("ota gh yes", 10);
+    TEST_ASSERT_TRUE(args.valid);
+    TEST_ASSERT_TRUE(args.github);
+    TEST_ASSERT_FALSE(args.confirmed);
+}
+
+/// `screen ota` открывает экран обновления.
+void test_screen_ota()
+{
+    const char* text = nullptr;
+    size_t len = 0;
+    TEST_ASSERT_EQUAL(
+        static_cast<int>(serialcmd::Kind::Screen), static_cast<int>(serialcmd::parse("screen ota", 10, &text, &len)));
+    TEST_ASSERT_EQUAL(static_cast<int>(serialcmd::Screen::Ota), static_cast<int>(serialcmd::parse_screen("ota", 3)));
+    TEST_ASSERT_EQUAL(static_cast<int>(serialcmd::Screen::Ota),
+        static_cast<int>(serialcmd::parse_screen("обновление", strlen("обновление"))));
+}
+
+/// `put begin <файл> <байт> <sha256>` — начало приёма.
+void test_put_begin()
+{
+    const char* line =
+        "put begin /firmware.bin 3130864 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    const size_t n = strlen(line);
+    const char* text = nullptr;
+    size_t len = 0;
+    TEST_ASSERT_EQUAL(
+        static_cast<int>(serialcmd::Kind::PutBegin), static_cast<int>(serialcmd::parse(line, n, &text, &len)));
+
+    const serialcmd::PutArgs args = serialcmd::parse_put(line, n);
+    TEST_ASSERT_TRUE(args.valid);
+    TEST_ASSERT_EQUAL(static_cast<int>(serialcmd::PutArgs::Step::Begin), static_cast<int>(args.step));
+    TEST_ASSERT_EQUAL_UINT(3130864u, static_cast<unsigned>(args.total));
+    TEST_ASSERT_EQUAL_STRING_LEN("/firmware.bin", args.path, args.path_len);
+    TEST_ASSERT_EQUAL_size_t(64, args.sha256_len);
+}
+
+/// Без хеша — отказ: принять файл и не суметь проверить его целость значит
+/// узнать о битой передаче только при запуске.
+void test_put_begin_requires_sha()
+{
+    const char* line = "put begin /firmware.bin 3130864";
+    TEST_ASSERT_FALSE(serialcmd::parse_put(line, strlen(line)).valid);
+
+    const char* short_sha = "put begin /firmware.bin 3130864 0123456";
+    TEST_ASSERT_FALSE(serialcmd::parse_put(short_sha, strlen(short_sha)).valid);
+
+    const char* bad_sha =
+        "put begin /firmware.bin 3130864 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdeg";
+    TEST_ASSERT_FALSE(serialcmd::parse_put(bad_sha, strlen(bad_sha)).valid);
+}
+
+/// Без размера — тоже отказ: «конец файла» тогда определить нечем.
+void test_put_begin_requires_size()
+{
+    const char* line = "put begin /firmware.bin abc 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    TEST_ASSERT_FALSE(serialcmd::parse_put(line, strlen(line)).valid);
+
+    const char* negative =
+        "put begin /firmware.bin -5 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    TEST_ASSERT_FALSE(serialcmd::parse_put(negative, strlen(negative)).valid);
+}
+
+/// `put data` — порция base64 как есть.
+void test_put_data()
+{
+    const char* line = "put data Zm9vYmFy";
+    const size_t n = strlen(line);
+    TEST_ASSERT_EQUAL(
+        static_cast<int>(serialcmd::Kind::PutData), static_cast<int>(serialcmd::parse(line, n, nullptr, nullptr)));
+
+    const serialcmd::PutArgs args = serialcmd::parse_put(line, n);
+    TEST_ASSERT_TRUE(args.valid);
+    TEST_ASSERT_EQUAL(static_cast<int>(serialcmd::PutArgs::Step::Data), static_cast<int>(args.step));
+    TEST_ASSERT_EQUAL_STRING_LEN("Zm9vYmFy", args.data, args.data_len);
+}
+
+/// `put data` без данных — не команда.
+void test_put_data_without_payload()
+{
+    TEST_ASSERT_FALSE(serialcmd::parse_put("put data", 8).valid);
+    TEST_ASSERT_FALSE(serialcmd::parse_put("put data   ", 11).valid);
+}
+
+/// `put end` — конец приёма.
+void test_put_end()
+{
+    TEST_ASSERT_EQUAL(
+        static_cast<int>(serialcmd::Kind::PutEnd), static_cast<int>(serialcmd::parse("put end", 7, nullptr, nullptr)));
+    TEST_ASSERT_TRUE(serialcmd::parse_put("put end", 7).valid);
+}
+
+/// `put end` с лишним словом — опечатка, а не «закончить».
+void test_put_end_with_extra_word_is_rejected()
+{
+    TEST_ASSERT_FALSE(serialcmd::parse_put("put end now", 11).valid);
+}
+
+/// `put` не ломает обычный вопрос, начинающийся с «put».
+void test_put_prefix_word_is_a_question()
+{
+    const char* text = nullptr;
+    size_t len = 0;
+    const auto kind = serialcmd::parse("ask put away", 12, &text, &len);
+    TEST_ASSERT_EQUAL(static_cast<int>(serialcmd::Kind::Ask), static_cast<int>(kind));
+    TEST_ASSERT_EQUAL_STRING_LEN("put away", text, len);
+}
+
+/// Незнакомый шаг — не команда.
+void test_put_unknown_step()
+{
+    TEST_ASSERT_EQUAL(static_cast<int>(serialcmd::Kind::Unknown),
+        static_cast<int>(serialcmd::parse("put flush", 9, nullptr, nullptr)));
+}
+
+/// Размер порции должен влезать в строку Serial с заголовком `put data `.
+void test_put_chunk_fits_serial_line()
+{
+    TEST_ASSERT_TRUE(serialcmd::kPutChunk > 0);
+    TEST_ASSERT_TRUE(serialcmd::kPutChunk <= 1024);
+    // base64 растёт на 4/3.
+    TEST_ASSERT_TRUE(serialcmd::kPutChunk * 4 / 3 + 20 <= 1024);
+}
+
 int main(int, char**)
 {
     UNITY_BEGIN();
@@ -471,5 +762,29 @@ int main(int, char**)
     RUN_TEST(test_parse_save_answer);
     RUN_TEST(test_screen_settings);
     RUN_TEST(test_parse_dev_step);
+    RUN_TEST(test_ota_status);
+    RUN_TEST(test_ota_check);
+    RUN_TEST(test_ota_start_requires_yes);
+    RUN_TEST(test_ota_start_confirmed);
+    RUN_TEST(test_ota_check_https);
+    RUN_TEST(test_ota_without_args_is_help);
+    RUN_TEST(test_ota_check_with_yes_is_rejected);
+    RUN_TEST(test_ota_prefix_word_is_a_question);
+    RUN_TEST(test_ota_releases);
+    RUN_TEST(test_help_mentions_releases);
+    RUN_TEST(test_ota_gh_requires_yes);
+    RUN_TEST(test_ota_gh_confirmed);
+    RUN_TEST(test_ota_gh_without_tag_is_help);
+    RUN_TEST(test_screen_ota);
+    RUN_TEST(test_put_begin);
+    RUN_TEST(test_put_begin_requires_sha);
+    RUN_TEST(test_put_begin_requires_size);
+    RUN_TEST(test_put_data);
+    RUN_TEST(test_put_data_without_payload);
+    RUN_TEST(test_put_end);
+    RUN_TEST(test_put_end_with_extra_word_is_rejected);
+    RUN_TEST(test_put_prefix_word_is_a_question);
+    RUN_TEST(test_put_unknown_step);
+    RUN_TEST(test_put_chunk_fits_serial_line);
     return UNITY_END();
 }

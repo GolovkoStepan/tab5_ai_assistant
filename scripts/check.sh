@@ -115,6 +115,22 @@ check_tests() {
         fail "тесты native: есть падения"
         return 1
     fi
+
+    # Те же тесты под санитайзерами: обычный прогон не видит ни записи за
+    # границу буфера, ни утечек. Так 29.11.2026 прошёл тест base64, который на
+    # одной архитектуре проходил, а на другой ронял прогон (см. docker-режим).
+    step "Тесты native под санитайзерами (ASan + UBSan)"
+    rm -rf .pio/build/native
+    if out=$(PLATFORMIO_BUILD_FLAGS='-fsanitize=address,undefined -fno-omit-frame-pointer -g' \
+        pio test -e native 2>&1); then
+        printf '%s\n' "$out" | tail -4
+        ok "тесты под санитайзерами чисты"
+    else
+        printf '%s\n' "$out" | tail -40
+        fail "санитайзеры нашли дефект — обычный прогон его скрывал"
+        return 1
+    fi
+    rm -rf .pio/build/native
 }
 
 check_cppcheck() {
@@ -191,8 +207,22 @@ run_docker() {
     # получил бы чужой формат. Копия монтируется как /src только для чтения,
     # а собирается уже без неё.
     local pio_cache="tab5-pio-core-${DOCKER_IMAGE//[:.]/-}"
+    # Архитектура. Раннеры GitHub Actions — x86_64, а Mac разработчика — arm64,
+    # и разница не косметическая: 29.11.2026 CI упал на тесте, который локально
+    # проходил, потому что запись за границу буфера на arm64 не задевала
+    # канарейку стека. Проверка, которая этого не воспроизводит, ничего не
+    # говорит о CI. По умолчанию берём платформу раннера; на arm64 Docker
+    # запустит её через эмуляцию (медленнее, зато честно).
+    local platform="${CHECK_DOCKER_PLATFORM:-linux/amd64}"
 
-    docker run --rm --dns "$dns" \
+    # Кэш содержит не только скачанные пакеты, но и собранный `penv` — двоичные
+    # файлы конкретной архитектуры. Общий том на arm64 и amd64 дал «Error: uv
+    # command not found»: Python-окружение из arm64 не запускается на x86_64.
+    # Архитектура в имени тома разводит их по разным каталогам.
+    local arch="${platform//\//-}"
+    pio_cache="${pio_cache}-${arch}"
+
+    docker run --rm --platform "$platform" --dns "$dns" \
         -v "$REPO_ROOT":/src:ro \
         -v "$pio_cache":/root/.platformio \
         -w /work "$DOCKER_IMAGE" bash -c "
@@ -234,6 +264,17 @@ run_docker() {
 
         echo '--- тесты ---'
         pio test -e native
+
+        # Те же тесты под санитайзерами. Обычный прогон их НЕ заменяет: 29.11.2026
+        # CI упал на test_base64, где тест объявлял ёмкость буфера больше самого
+        # буфера — декодер честно писал за границу. На arm64 (машина разработчика)
+        # это проходило молча, на x86_64 роняло прогон SIGABRT, и «локально
+        # зелено» ничего не значило. Санитайзеры ловят такое независимо от
+        # архитектуры — и заодно нашли утечку strndup в test_web_sources.
+        echo '--- тесты под санитайзерами (ASan + UBSan) ---'
+        rm -rf .pio/build/native
+        PLATFORMIO_BUILD_FLAGS='-fsanitize=address,undefined -fno-omit-frame-pointer -g' \
+            pio test -e native
 
         # Сборка прошивки: в CI это отдельный job, и он собирает на Linux.
         # Раньше docker-режим её пропускал, поэтому «локально зелено» ничего
