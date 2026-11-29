@@ -175,6 +175,8 @@ void NotesScreen::onEnter()
     _selected = 0;
     _first = 0;
     _scroll = 0;
+    _drawn_scroll = -1;
+    _scroll_delta = 0;
     _error[0] = '\0';
     _notice_ok = false;
     _query[0] = '\0';
@@ -203,7 +205,7 @@ void NotesScreen::onExit()
 
 bool NotesScreen::dirty() const
 {
-    if (_redraw_all || _redraw_text || _redraw_caret || _redraw_footer) return true;
+    if (_redraw_all || _redraw_text || _redraw_caret || _redraw_footer || _scroll_delta != 0) return true;
     if (_mode != Mode::List && _mode != Mode::Search) return false;
 
     // Выбор и окно списка меняются без флага перерисовки: стрелка двигает
@@ -336,6 +338,7 @@ bool NotesScreen::open_doc(const char* rel)
 
     _dirty = false;
     _scroll = 0;
+    _scroll_delta = 0;
     _desired_col = 0;
     _mode = Mode::View;
     _error[0] = '\0';
@@ -343,6 +346,7 @@ bool NotesScreen::open_doc(const char* rel)
 
     after_edit(false);
     _scroll = 0;
+    _scroll_delta = 0;
     _redraw_all = true;
 
     return true;
@@ -408,6 +412,7 @@ void NotesScreen::begin_edit()
     _ed.caret = 0;
     _desired_col = 0;
     _scroll = 0;
+    _scroll_delta = 0;
     _redraw_all = true;
 }
 
@@ -667,7 +672,10 @@ bool NotesScreen::onKey(const hw::KeyEvent& ev)
         if (is_special(ev, keymap::Special::Up)) {
             if (_scroll > 0) {
                 --_scroll;
-                _redraw_text = true;
+                // Накапливаем, а не присваиваем: при автоповторе несколько
+                // событий успевают прийти до кадра, и «последняя дельта
+                // побеждает» потеряла бы остальные сдвиги.
+                _scroll_delta = (_scroll_delta > 0) ? 0 : _scroll_delta - 1;
             }
             return false;
         }
@@ -675,7 +683,7 @@ bool NotesScreen::onKey(const hw::KeyEvent& ev)
             const int max_scroll = _rows > kTextRows ? _rows - kTextRows : 0;
             if (_scroll < max_scroll) {
                 ++_scroll;
-                _redraw_text = true;
+                _scroll_delta = (_scroll_delta < 0) ? 0 : _scroll_delta + 1;
             }
             return false;
         }
@@ -798,6 +806,7 @@ void NotesScreen::new_note()
     // придумывать название за человека незачем.
     _dirty = false;
     _scroll = 0;
+    _scroll_delta = 0;
     _desired_col = 0;
     _mode = Mode::Edit;
     _from_search = false;
@@ -806,6 +815,7 @@ void NotesScreen::new_note()
 
     after_edit(false);
     _scroll = 0;
+    _scroll_delta = 0;
     _redraw_all = true;
 
     notice("Новая заметка · напишите название первой строкой, Ctrl+S — сохранить");
@@ -1013,7 +1023,12 @@ void NotesScreen::draw()
             draw_text(false);
             draw_status();
             draw_hints();
-        } else if (_redraw_text) {
+        } else if (_scroll_delta != 0 && shift_text(_scroll_delta)) {
+            // Прокрутка сдвигом уже нарисованного (Р-062). Полная перерисовка
+            // окна здесь заливала двадцать четыре строки чёрным — на панели
+            // это и было мерцание при каждом нажатии стрелки.
+            draw_status();
+        } else if (_redraw_text || _scroll_delta != 0) {
             draw_text(false);
             draw_status();
         } else if (_redraw_footer) {
@@ -1051,6 +1066,7 @@ void NotesScreen::draw()
     _redraw_text = false;
     _redraw_caret = false;
     _redraw_footer = false;
+    _scroll_delta = 0;
 }
 
 void NotesScreen::draw_header()
@@ -1248,8 +1264,76 @@ void NotesScreen::draw_text(bool with_caret)
         ui::text_plain(line, kMargin, kTextY + i * kLineH, with_caret ? TFT_WHITE : kColorDim);
     }
 
+    _drawn_scroll = _scroll;
+
     // Каретку рисуем после текста: она поверх строки.
     if (with_caret) draw_caret();
+}
+
+/// Нарисовать одну строку окна по её номеру в раскладке.
+void NotesScreen::draw_text_row(int row)
+{
+    if (row < 0 || row >= _rows || _row_offsets == nullptr) return;
+
+    const int screen_row = row - _scroll;
+    if (screen_row < 0 || screen_row >= kTextRows) return;
+
+    const size_t from = _row_offsets[row];
+    const size_t to = row + 1 <= _rows ? _row_offsets[row + 1] : _ed.len;
+    const size_t len = to > from ? to - from : 0;
+
+    static char line[512];
+    expand_line(_ed.data + from, len, line, sizeof(line));
+
+    const int y = kTextY + screen_row * kLineH;
+    M5.Display.fillRect(0, y, M5.Display.width(), kLineH, TFT_BLACK);
+    ui::text_plain(line, kMargin, y, _mode == Mode::Edit ? TFT_WHITE : kColorDim);
+}
+
+/// Сдвинуть нарисованное окно текста на `dy` строк.
+///
+/// Прокрутка стрелкой раньше заливала всю область чёрным и рисовала двадцать
+/// четыре строки заново — на панели это читалось как мерцание (Р-062). Здесь
+/// готовое изображение уезжает через `copyRect` (быстрая операция панели), а
+/// рисуются только открывшиеся строки: одна на нажатие.
+///
+/// Условия, без которых сдвиг неверен: окно уже было нарисовано, его «форма»
+/// не изменилась (всегда kTextRows строк) и сдвиг не больше высоты области.
+bool NotesScreen::shift_text(int dy)
+{
+    if (_drawn_scroll < 0) return false;
+    if (dy == 0) return false;
+
+    const int area_h = kTextRows * kLineH;
+    const int shift = dy * kLineH;
+    if (shift <= -area_h || shift >= area_h) return false;
+
+    // Сдвиг верен, только когда и старое, и новое окно заполнены до конца:
+    // у последней страницы внизу пусто, и копирование притащило бы туда
+    // строки, которых уже нет.
+    if (_drawn_scroll + kTextRows > _rows) return false;
+    if (_scroll + kTextRows > _rows) return false;
+
+    // Каретка на панели есть — сдвиг её не потащит; её рисуем заново.
+    _drawn_caret_row = -1;
+    _drawn_caret_col = -1;
+
+    if (shift > 0) {
+        // Окно уехало вниз (листаем к началу): вверху открылась полоса.
+        M5.Display.copyRect(0, kTextY + shift, M5.Display.width(), area_h - shift, 0, kTextY);
+        for (int i = 0; i < dy; ++i)
+            draw_text_row(_scroll + i);
+    } else {
+        const int d = -shift;
+        // Окно уехало вверх (листаем к концу): полоса открылась внизу.
+        M5.Display.copyRect(0, kTextY, M5.Display.width(), area_h - d, 0, kTextY + d);
+        // `dy` отрицателен: открылись строки с `kTextRows + dy` до последней.
+        for (int i = kTextRows + dy; i < kTextRows; ++i)
+            draw_text_row(_scroll + i);
+    }
+
+    _drawn_scroll = _scroll;
+    return true;
 }
 
 void NotesScreen::draw_caret()

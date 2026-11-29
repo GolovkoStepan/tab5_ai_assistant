@@ -150,29 +150,28 @@ void progress_label(size_t written, size_t total, char* out, size_t out_len)
         static_cast<unsigned>((t * 100ULL) / 1048576ULL % 100ULL), pct);
 }
 
-/// Нарисовать полосу прогресса.
-void draw_bar(size_t written, size_t total)
+/// Ширина полосы прогресса и сколько пикселей залито при данном прогрессе.
+///
+/// Считается в одном месте, чтобы отрисовка приращения и полная отрисовка не
+/// разошлись в округлении: иначе полоса «дрожала» бы на границе пикселя.
+int bar_width()
 {
     const int right = ui::tray_left_edge(M5.Display.width()) - kValuePad;
     const int width = right - kMargin;
-    if (width <= 0) return;
+    return width > 0 ? width : 0;
+}
 
-    M5.Display.fillRect(kMargin, kBarY, width, kBarH, kColorFrame);
+int bar_filled_for(size_t written, size_t total)
+{
+    const int width = bar_width();
+    if (width <= 0 || total == 0) return 0;
 
-    int filled = 0;
-    if (total > 0) {
-        const unsigned long long frac =
-            (static_cast<unsigned long long>(written) * static_cast<unsigned long long>(width)) / total;
-        filled = static_cast<int>(frac);
-        if (filled > width) filled = width;
-        if (filled < 0) filled = 0;
-    }
-    if (filled > 0) M5.Display.fillRect(kMargin, kBarY, filled, kBarH, kColorBar);
-    M5.Display.drawRect(kMargin, kBarY, width, kBarH, kColorValue);
-
-    char label[64];
-    progress_label(written, total, label, sizeof(label));
-    ui::text(label, kMargin, kBarLabelY, kColorFaint);
+    const unsigned long long frac =
+        (static_cast<unsigned long long>(written) * static_cast<unsigned long long>(width)) / total;
+    int filled = static_cast<int>(frac);
+    if (filled > width) filled = width;
+    if (filled < 0) filled = 0;
+    return filled;
 }
 
 /// Нарисовать вкладки: «С GitHub» и «С карты».
@@ -324,6 +323,42 @@ void OtaScreen::set_view(const View& view)
     _view = view;
 }
 
+void OtaScreen::draw_bar(size_t written, size_t total)
+{
+    const int width = bar_width();
+    if (width <= 0) return;
+
+    const int filled = bar_filled_for(written, total);
+
+    // Полная отрисовка — только когда на панели полосы нет или сменился
+    // масштаб. Иначе на каждой порции данных заливался бы весь прямоугольник
+    // фона, а затем поверх него — заполнение: на трёхмиллионном образе это
+    // сотни полных заливок 900x26, и панель показывает это мерцанием.
+    const bool fresh = _bar_filled < 0 || _bar_total != total || _bar_filled > filled;
+    if (fresh) {
+        M5.Display.fillRect(kMargin, kBarY, width, kBarH, kColorFrame);
+        if (filled > 0) M5.Display.fillRect(kMargin, kBarY, filled, kBarH, kColorBar);
+        M5.Display.drawRect(kMargin, kBarY, width, kBarH, kColorValue);
+    } else if (filled > _bar_filled) {
+        // Только прирост: заливаем строго до внутреннего края рамки, иначе
+        // следующая полная отрисовка затирала бы её же.
+        M5.Display.fillRect(kMargin + _bar_filled, kBarY, filled - _bar_filled, kBarH, kColorBar);
+    }
+    _bar_filled = filled;
+    _bar_total = total;
+
+    char label[64];
+    progress_label(written, total, label, sizeof(label));
+    // Подпись перерисовываем только при смене текста: «2.11 МиБ из 2.99 МиБ
+    // (70 %)» меняется раз в несколько порций, а не на каждой, и рисовать её
+    // вхолостую — тоже мерцание.
+    if (strcmp(label, _bar_label) != 0) {
+        M5.Display.fillRect(kMargin, kBarLabelY - 2, width, 22, TFT_BLACK);
+        ui::text(label, kMargin, kBarLabelY, kColorFaint);
+        snprintf(_bar_label, sizeof(_bar_label), "%s", label);
+    }
+}
+
 void OtaScreen::invalidate()
 {
     _redraw_all = true;
@@ -341,8 +376,27 @@ OtaScreen::Request OtaScreen::onKey(const hw::KeyEvent& ev)
     //
     // Ctrl+Tab — переключение вкладки. Проверяется раньше списка: иначе из
     // списка на «С карты» было бы не перейти — ветка списка возвращает ответ
-    // на всё, что ей незнакомо, и общие клавиши до неё не доходят.
+    // на всё, что ей незнакомо.
     if (ev.ctrl && is_special && ev.special == keymap::Special::Tab) return Request::SwitchTab;
+
+    // Ctrl+H — «обновить список». Вкладка «H», потому что «R» занята
+    // перезагрузкой: перезагрузить плату и перечитать список — разные
+    // действия, и путать их нельзя. Работает и после записи: вернуться к
+    // списку, чтобы поставить другую версию, — обычное дело.
+    //
+    // Проверяется РАНЬШЕ ветки списка: та возвращает `Request::None` на всё
+    // незнакомое, и Ctrl+H до общей проверки не доходил — на заполненном
+    // списке клавиша молчала, хотя подсказка её обещала. Отсюда же работает
+    // и пустой список (пригодных релизов могло не быть вовсе): тогда `↑↓` и
+    // `Enter` делать нечего, а перечитать — единственное осмысленное действие.
+    //
+    // Исключение — идущая запись: она блокирующая, и кадры с клавишами в неё
+    // не попадают вовсе; проверка стоит ради честности условия, а не работы.
+    if (_view.tab == Tab::Github && is_char && ev.ctrl && (strcmp(ev.utf8, "h") == 0 || strcmp(ev.utf8, "р") == 0)) {
+        const bool busy =
+            _view.phase == Phase::Checking || _view.phase == Phase::Writing || _view.phase == Phase::Downloading;
+        if (!busy) return Request::LoadReleases;
+    }
 
     if (_view.tab == Tab::Github && _view.phase == Phase::List) {
         if (is_special && ev.special == keymap::Special::Up) return move_selection(-1);
@@ -363,25 +417,10 @@ OtaScreen::Request OtaScreen::onKey(const hw::KeyEvent& ev)
     if (_view.tab == Tab::Github && (_view.phase == Phase::Idle || _view.phase == Phase::Loading)) {
         if (is_special && ev.special == keymap::Special::Enter) return Request::LoadReleases;
         if (is_special && ev.special == keymap::Special::Escape) return Request::Close;
-        if (is_char && ev.ctrl && (strcmp(ev.utf8, "h") == 0 || strcmp(ev.utf8, "р") == 0))
-            return Request::LoadReleases;
         return Request::None;
     }
 
     if (is_special && ev.special == keymap::Special::Escape) return Request::Close;
-
-    // Ctrl+H — «обновить список». Вкладка «H», потому что «R» занята
-    // перезагрузкой: перезагрузить плату и перечитать список — разные
-    // действия, и путать их нельзя. Работает и после записи: вернуться к
-    // списку, чтобы поставить другую версию, — обычное дело.
-    //
-    // Здесь же фаза `List` с пустым списком: пригодных релизов могло не быть
-    // вовсе (до первого годного релиза), и тогда `↑↓`/`Enter` нечего делать, а
-    // `Ctrl+H` — единственное осмысленное действие. Раньше эта ветка стояла
-    // после `return` для фазы списка, и на пустом списке Ctrl+H не работал.
-    if (_view.tab == Tab::Github && is_char && ev.ctrl && (strcmp(ev.utf8, "h") == 0 || strcmp(ev.utf8, "р") == 0)) {
-        return Request::LoadReleases;
-    }
 
     // R — перезагрузка после записи. В ЙЦУКЕН это «к». Проверяется до вкладки:
     // после скачивания с GitHub вкладка остаётся «С GitHub», и без этого
@@ -518,6 +557,10 @@ void OtaScreen::draw()
         M5.Display.fillScreen(TFT_BLACK);
         ui::draw_tray(M5.Display.width());
 
+        // Экран залит целиком — полосы на панели больше нет.
+        _bar_filled = -1;
+        _bar_label[0] = '\0';
+
         // Заголовок и подсказка меняются вместе с фазой, поэтому при полной
         // отрисовке рисуем их здесь, а при точечной — только если фаза другая.
         ui::text(title_for(_view.phase), kMargin, kTitleY, title_color(_view.phase));
@@ -582,6 +625,8 @@ void OtaScreen::draw()
 
         if (_view.phase != Phase::Writing && _view.phase != Phase::Written && _view.phase != Phase::Downloading) {
             M5.Display.fillRect(kMargin, kBarY, right - kMargin, kBarH + 30, TFT_BLACK);
+            _bar_filled = -1;  // полосы на панели больше нет
+            _bar_label[0] = '\0';
         }
     }
 
