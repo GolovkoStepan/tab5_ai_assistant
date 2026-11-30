@@ -723,6 +723,77 @@ void test_put_chunk_fits_serial_line()
     TEST_ASSERT_TRUE(serialcmd::kPutChunk * 4 / 3 + 20 <= 1024);
 }
 
+/// Подмена процента заряда: `batt 5` — проверка порогов без часов разрядки.
+void test_batt_accepts_percent()
+{
+    const auto kind = serialcmd::parse("batt 5", 6, nullptr, nullptr);
+    TEST_ASSERT_EQUAL_INT(static_cast<int>(serialcmd::Kind::Battery), static_cast<int>(kind));
+
+    const serialcmd::BattArgs a = serialcmd::parse_batt("batt 5", 6);
+    TEST_ASSERT_TRUE(a.valid);
+    TEST_ASSERT_FALSE(a.auto_restore);
+    TEST_ASSERT_EQUAL_INT(5, a.percent);
+
+    // Границы диапазона: 0 и 100 — законные проценты.
+    TEST_ASSERT_EQUAL_INT(0, serialcmd::parse_batt("batt 0", 6).percent);
+    const serialcmd::BattArgs max = serialcmd::parse_batt("batt 100", 8);
+    TEST_ASSERT_TRUE(max.valid);
+    TEST_ASSERT_EQUAL_INT(100, max.percent);
+
+    // Пробелы перед числом не мешают: команду набирают руками.
+    TEST_ASSERT_EQUAL_INT(20, serialcmd::parse_batt("batt   20", 9).percent);
+}
+
+/// `batt auto` возвращает настоящее измерение.
+void test_batt_auto_restores()
+{
+    const serialcmd::BattArgs a = serialcmd::parse_batt("batt auto", 9);
+    TEST_ASSERT_TRUE(a.valid);
+    TEST_ASSERT_TRUE(a.auto_restore);
+
+    // Регистр не важен, как у остальных команд.
+    const serialcmd::BattArgs b = serialcmd::parse_batt("BATT AUTO", 9);
+    TEST_ASSERT_TRUE(b.valid);
+    TEST_ASSERT_TRUE(b.auto_restore);
+}
+
+/// Мусор в аргументе — не команда: подменять заряд по опечатке нельзя.
+void test_batt_rejects_bad_input()
+{
+    // Без аргумента.
+    TEST_ASSERT_FALSE(serialcmd::parse_batt("batt", 4).valid);
+    TEST_ASSERT_FALSE(serialcmd::parse_batt("batt   ", 7).valid);
+
+    // Больше 100 %, отрицательный, со знаком или мусором в хвосте.
+    TEST_ASSERT_FALSE(serialcmd::parse_batt("batt 101", 8).valid);
+    TEST_ASSERT_FALSE(serialcmd::parse_batt("batt -5", 7).valid);
+    TEST_ASSERT_FALSE(serialcmd::parse_batt("batt +5", 7).valid);
+    TEST_ASSERT_FALSE(serialcmd::parse_batt("batt 5%", 7).valid);
+    TEST_ASSERT_FALSE(serialcmd::parse_batt("batt 5 6", 8).valid);
+
+    // Не наша команда вовсе.
+    TEST_ASSERT_FALSE(serialcmd::parse_batt("battery 5", 9).valid);
+}
+
+/// Слово, начинающееся с «batt», остаётся вопросом модели.
+void test_batt_prefix_word_is_a_question()
+{
+    // Как и `put`: «battery почти села» — вопрос, а не команда. Склеивать такие
+    // слова в команду значило бы съесть вопрос читателя.
+    const char* text = nullptr;
+    size_t len = 0;
+    const auto kind = serialcmd::parse("ask battery почти села", 23, &text, &len);
+    TEST_ASSERT_EQUAL(static_cast<int>(serialcmd::Kind::Ask), static_cast<int>(kind));
+    TEST_ASSERT_EQUAL_STRING_LEN("battery почти села", text, len);
+}
+
+/// Подсказка называет команду — иначе о ней никто не узнает.
+void test_help_mentions_batt()
+{
+    TEST_ASSERT_NOT_NULL(strstr(serialcmd::help_text(), "batt"));
+    TEST_ASSERT_NOT_NULL(strstr(serialcmd::batt_help_text(), "batt auto"));
+}
+
 int main(int, char**)
 {
     UNITY_BEGIN();
@@ -786,5 +857,10 @@ int main(int, char**)
     RUN_TEST(test_put_prefix_word_is_a_question);
     RUN_TEST(test_put_unknown_step);
     RUN_TEST(test_put_chunk_fits_serial_line);
+    RUN_TEST(test_batt_accepts_percent);
+    RUN_TEST(test_batt_auto_restores);
+    RUN_TEST(test_batt_rejects_bad_input);
+    RUN_TEST(test_batt_prefix_word_is_a_question);
+    RUN_TEST(test_help_mentions_batt);
     return UNITY_END();
 }

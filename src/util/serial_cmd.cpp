@@ -162,6 +162,11 @@ Kind parse(const char* line, size_t len, const char** out_text, size_t* out_len)
         return Kind::Screen;
     }
 
+    // `batt <процент|auto>` — подмена процента заряда. Как и `put`, аргументы
+    // разбирает отдельная функция: разбор с числом и словом `auto` в `parse()`
+    // не помещается.
+    if (starts_with_ci(s, n, "batt") && (n == 4 || is_space(s[4]))) return Kind::Battery;
+
     // `put …` — приём файла по Serial. Как и у `ota`, аргументы разбирает
     // отдельная функция: их до трёх, и в `out_text` они не помещаются.
     if (starts_with_ci(s, n, "put") && (n == 3 || is_space(s[3]))) {
@@ -233,6 +238,7 @@ const char* help_text()
            "\"ota releases\" — список релизов с GitHub; \"ota gh <тег> yes\" — скачать релиз и записать; "
            "\"put begin <файл> <байт> <sha256>\", \"put data <base64>\", \"put end\" — "
            "положить файл на карту по Serial; "
+           "\"batt <процент>\" — подменить заряд на 10 с, \"batt auto\" — вернуть настоящее; "
            "\"help\" — эта подсказка";
 }
 
@@ -452,6 +458,47 @@ Screen parse_screen(const char* name, size_t len)
     if (word_is(name, len, "settings") || word_is(name, len, "параметры")) return Screen::Settings;
     if (word_is(name, len, "ota") || word_is(name, len, "обновление")) return Screen::Ota;
     return Screen::None;
+}
+
+BattArgs parse_batt(const char* line, size_t len)
+{
+    BattArgs args;
+    if (line == nullptr || len <= 4) return args;
+    if (!starts_with_ci(line, len, "batt")) return args;
+    if (!is_space(line[4])) return args;
+
+    size_t i = 4;
+    while (i < len && is_space(line[i]))
+        ++i;
+    if (i >= len) return args;  // «batt» без аргумента — не команда
+
+    if (word_is(line + i, len - i, "auto")) {
+        args.valid = true;
+        args.auto_restore = true;
+        return args;
+    }
+
+    // Только цифры: «-5», «12abc», «20 %» — не команда. Понижение заряда — не
+    // то, что стоит угадывать по опечатке.
+    int value = 0;
+    size_t digits = 0;
+    for (; i < len; ++i) {
+        if (line[i] < '0' || line[i] > '9') return args;
+        value = value * 10 + (line[i] - '0');
+        if (value > 100) return args;  // больше 100 % не бывает
+        ++digits;
+    }
+    if (digits == 0) return args;
+
+    args.valid = true;
+    args.percent = value;
+    return args;
+}
+
+const char* batt_help_text()
+{
+    return "Serial: \"batt <процент>\" — подменить заряд на 10 с (проверка порогов разряда), "
+           "\"batt auto\" — вернуть настоящее измерение";
 }
 
 }  // namespace serialcmd

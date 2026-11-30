@@ -19,6 +19,8 @@
     ./scripts/fake_api.py --mode empty          # «поиск без результата»
     ./scripts/fake_api.py --mode error          # «поиск не удался»
     ./scripts/fake_api.py --mode recover        # 500 на первой попытке, успех на повторе
+    ./scripts/fake_api.py --mode retry429       # 429 + Retry-After: 2, успех на повторе
+    ./scripts/fake_api.py --mode denial429      # 429 «лимит трат» — повтора быть НЕ должно
     ./scripts/fake_api.py --mode ok             # контроль: поиск что-то нашёл
     ./scripts/fake_api.py --mode fat            # вызовы по 3.5 КБ: бюджет истории (Р-047)
     ./scripts/fake_api.py --mode empty --port 8765
@@ -207,18 +209,41 @@ class Handler(BaseHTTPRequestHandler):
             # Второй режим важен отдельно: успешный повтор обязан разобрать
             # ответ, а не только дойти до сервера.
             fail_now = Handler.mode == "error" or (Handler.mode == "recover" and Handler.searches == 1)
-            if fail_now:
-                # 500 — временная ошибка, прошивка повторит её дважды. Это тоже
-                # часть проверки: важно, что повторы не вешают плату и что они
-                # отправляют ТО ЖЕ тело (иначе сервер увидит пустой запрос).
-                payload = json.dumps({"error": {"message": "фальшивый сбой сервера"}}, ensure_ascii=False).encode("utf-8")
-                self.send_response(500)
+            rate_now = Handler.mode == "retry429" and Handler.searches == 1
+            if fail_now or rate_now:
+                # 5xx и 429 — временные ошибки, прошивка повторит их дважды. Это
+                # тоже часть проверки: важно, что повторы не вешают плату и что
+                # они отправляют ТО ЖЕ тело (иначе сервер увидит пустой запрос).
+                if rate_now:
+                    # Отдельный режим: 429 с `Retry-After`. Раньше этот путь не
+                    # проверялся живьём вовсе — фальшивый сервер умел только
+                    # 500. Пауза 2 с, а не 30: проверяется, что заголовок
+                    # прочитан, а не терпение приёмщика.
+                    payload = json.dumps({"error": {"message": "фальшивая перегрузка"}}, ensure_ascii=False).encode("utf-8")
+                    self.send_response(429)
+                    self.send_header("Retry-After", "2")
+                else:
+                    payload = json.dumps({"error": {"message": "фальшивый сбой сервера"}}, ensure_ascii=False).encode("utf-8")
+                    self.send_response(500)
                 self.send_header("Content-Type", "application/json")
                 self.send_header("Content-Length", str(len(payload)))
                 self.end_headers()
                 self.wfile.write(payload)
                 return
-            self.stream(search_stream("ok" if Handler.mode == "recover" else Handler.mode))
+            if Handler.mode == "denial429":
+                # 429, но это не перегрузка: кончились деньги по ключу. Повтор
+                # здесь бессмысленен и стоит полминуты ожидания (Р-037), и
+                # различие живёт в тексте тела (`api::quota_exhausted`).
+                payload = json.dumps(
+                    {"error": {"message": "Spending limit exceeded: 100,22 руб. / 100,00 руб."}}, ensure_ascii=False
+                ).encode("utf-8")
+                self.send_response(429)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+                return
+            self.stream(search_stream("ok" if Handler.mode in ("recover", "retry429", "denial429") else Handler.mode))
             return
 
         # Основной запрос. Отличаем первый шаг от второго по ПОСЛЕДНЕМУ
@@ -258,7 +283,11 @@ class Handler(BaseHTTPRequestHandler):
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--mode", default="empty", choices=["empty", "error", "recover", "ok", "fat"])
+    parser.add_argument(
+        "--mode",
+        default="empty",
+        choices=["empty", "error", "recover", "retry429", "denial429", "ok", "fat"],
+    )
     parser.add_argument("--port", type=int, default=8765)
     parser.add_argument("--host", default="0.0.0.0")
     args = parser.parse_args()

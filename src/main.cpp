@@ -48,6 +48,7 @@
 #include "util/backlight.h"
 #include "util/device_settings.h"
 #include "util/format.h"
+#include "util/ota_guard.h"
 #include "util/power_guard.h"
 #include "util/releases.h"
 #include "util/serial_cmd.h"
@@ -796,6 +797,41 @@ struct PowerSnapshot {
 PowerSnapshot g_power;
 unsigned long g_power_at_ms = 0;
 
+/// Подмена процента заряда по Serial (`batt <процент>`), -1 — подмены нет.
+///
+/// Зачем. Пороги разряда 20/10/5 % годами числились техдолгом: чтобы увидеть
+/// предупреждение на живой плате, аккумулятор надо разряжать часами. Хуже:
+/// пороги в настройках ограничены сверху 60 % (`devsettings::kMaxBattery`),
+/// поэтому на заряженной плате предупреждение не вызвать никак — включая
+/// правило отказа от записи прошивки, которое проверяется тем же способом.
+///
+/// Подмена подставляется в то же поле `g_power.level`, что читают все
+/// потребители, поэтому проверяется вся цепочка: баннер, трей, светодиоды,
+/// аварийное выключение и запрет записи. Действует по времени, а не до отмены:
+/// забытая подмена сделала бы плату «заряженной» навсегда, и аварийное
+/// выключение не сработало бы. Настоящее значение не теряется — `batt auto`
+/// возвращает его сразу.
+int g_battery_override = -1;
+unsigned long g_battery_override_at_ms = 0;
+
+/// Подменить процент заряда или вернуть настоящее измерение.
+///
+/// @param percent 0..100 или отрицательное — вернуть настоящее
+void set_battery_override(int percent)
+{
+    if (percent < 0) {
+        g_battery_override = -1;
+        g_battery_override_at_ms = 0;
+        Serial.println("Serial: подмена заряда снята, процент снова с INA226");
+        return;
+    }
+
+    g_battery_override = percent;
+    g_battery_override_at_ms = millis();
+    Serial.printf(
+        "Serial: заряд подменён на %d %% на %lu с (проверка порогов)\n", percent, serialcmd::kBatteryOverrideMs / 1000);
+}
+
 /// Обновить состояние питания, если прошла секунда.
 void update_power()
 {
@@ -820,6 +856,22 @@ void update_power()
     // считается здесь, а не в каждом потребителе.
     g_power.level =
         (g_power.state == m5::charge_state_t::discharging && !g_power.absent) ? M5.Power.getBatteryLevel() : -1;
+
+    // Подмена по Serial — ПОСЛЕ настоящего измерения и поверх него. Она
+    // действует и на заряде, и без аккумулятора: иначе проверка порогов на
+    // заряженной плате (а она почти всегда заряжена) осталась бы невозможной.
+    // Наличие аккумулятора подмена не трогает — это отдельное измерение, и
+    // врать про него значило бы менять правила Р-034.
+    if (g_battery_override >= 0) {
+        const long age = static_cast<long>(now - g_battery_override_at_ms);
+        if (age >= static_cast<long>(serialcmd::kBatteryOverrideMs)) {
+            Serial.printf("Serial: подмена заряда (%d %%) истекла, снова с INA226\n", g_battery_override);
+            g_battery_override = -1;
+            g_battery_override_at_ms = 0;
+        } else {
+            g_power.level = g_battery_override;
+        }
+    }
 }
 
 /// Отметить активность человека: любая клавиша или тап.
@@ -933,7 +985,12 @@ void update_backlight()
 /// что показать и когда выключаться. Опрос питания уже идёт раз в секунду в
 /// update_power(), поэтому и проверка идёт с той же частотой, а не по кадрам:
 /// за десять миллисекунд заряд не меняется.
-void update_power_guard()
+///
+/// @param force посчитать прямо сейчас, не дожидаясь секунды. Нужно команде
+///              `batt` по Serial (Р-064): она меняет процент, и без этого
+///              эффект был бы виден только в следующем кадре — а скрипт
+///              приёмки уже печатает журнал и решил бы, что команда не сработала.
+void update_power_guard(bool force = false)
 {
     static power::Level shown = power::Level::Ok;
     static unsigned long at_ms = 0;
@@ -946,7 +1003,7 @@ void update_power_guard()
     constexpr int kShutdownStreak = 3;
 
     const unsigned long now = millis();
-    if (at_ms != 0 && now - at_ms < 1000) return;
+    if (!force && at_ms != 0 && now - at_ms < 1000) return;
     at_ms = now;
 
     power::Thresholds t;
@@ -1228,6 +1285,56 @@ void load_releases()
     }
 }
 
+/// Можно ли начинать запись прошивки при текущем питании.
+///
+/// Правило записано в плане v1.2.0 как работающее, а в коде его не было до
+/// 30.11.2026 — нашлось чтением кода, не тестами: правило живёт здесь, в
+/// `main`, а `env:native` этот файл не собирает. Отсюда отдельный модуль
+/// `util/ota_guard` с тестами: решение считается там, а здесь только
+/// перевод «что известно о питании» в его форму.
+///
+/// Вызывается на всех трёх путях записи (`Ctrl+U`, `ota start`, `ota gh`):
+/// три копии правила разошлись бы так же, как когда-то разошлись два пути к
+/// `Update` (Р-052).
+///
+/// @param where что именно пишется — для журнала: `ota start` или `ota gh`
+/// @return true, если писать можно; при отказе экран и Serial уже сказали
+bool ota_power_allows_write(const char* where)
+{
+    otaguard::PowerState p;
+    p.level = g_power.level;
+    p.charging = g_power.state == m5::charge_state_t::charging;
+    p.battery_absent = g_power.absent;
+
+    const uint8_t warn = g_settings.config().battery_warn_percent;
+    const otaguard::Verdict verdict = otaguard::check(p, warn);
+
+    char why[160];
+    otaguard::reason(verdict, p, warn, why, sizeof(why));
+
+    // Печатаем ВСЕГДА, включая разрешение: при приёмочном прогоне «отказ» без
+    // причины неотличим от «правило сработало по мусору», а «разрешено»
+    // непонятно, чем именно. Одна строка в журнале стоит дешевле, чем
+    // повторный прогон с догадками.
+    Serial.printf("Serial: %s — питание: %s\n", where, why);
+
+    if (verdict != otaguard::Verdict::BatteryLow) return true;
+
+    // Отказ виден так же, как отказ проверки образа: на экране в строке
+    // вердикта и в журнале. Иначе `Ctrl+S` после `Ctrl+H` молчал бы, а
+    // скрипт приёмки прочитал бы тишину как «запись идёт».
+    const char* text = otaguard::message(verdict);
+    ui::OtaScreen::View v = build_ota_view();
+    v.phase = ui::OtaScreen::Phase::Failed;
+    snprintf(v.verdict, sizeof(v.verdict), "%s", text);
+    g_ota_screen.set_view(v);
+    g_ota_screen.invalidate();
+    g_ota_screen.draw();
+
+    Serial.printf("Serial: запись не начата — %s\n", text);
+    return false;
+}
+
 /// Скачать выбранный релиз прямо в неактивный слот.
 ///
 /// Хеш берётся из ответа API (`digest`), а не из файла рядом: GitHub отдаёт
@@ -1247,6 +1354,10 @@ void download_selected_release()
         Serial.printf("Serial: %s не годится — %s\n", r.tag, r.reason);
         return;
     }
+
+    // Питание до скачивания, а не после: скачать три мегабайта и только потом
+    // узнать, что писать нельзя, — это минута трафика и лимита GitHub впустую.
+    if (!ota_power_allows_write("ota gh")) return;
 
     snprintf(g_release_url, sizeof(g_release_url), "%s", r.url);
     snprintf(g_release_sha256, sizeof(g_release_sha256), "%s", r.sha256);
@@ -1446,6 +1557,11 @@ void handle_ota_request(ui::OtaScreen::Request req)
             Serial.printf("Serial: запись не начата — %s\n", text);
             return;
         }
+
+        // Питание — после проверки образа, но до записи: смотреть его на
+        // образе, который всё равно будет отвергнут, значит показать отказ не
+        // по той причине. Правило живёт в util/ota_guard (тесты на хосте).
+        if (!ota_power_allows_write("ota start")) return;
 
         Serial.printf("Serial: записываю образ %s…\n", g_ota_path);
 
@@ -2174,6 +2290,27 @@ void poll_serial_command()
                     // команды.
                     snprintf(g_ota_path, sizeof(g_ota_path), "%s", g_receiver.path());
                     Serial.printf("Serial: приём закончен — %s\n", err);
+                    break;
+                }
+                case serialcmd::Kind::Battery: {
+                    // Подмена процента заряда: проверка порогов разряда и
+                    // правила отказа от записи без часов разрядки АКБ.
+                    const serialcmd::BattArgs args = serialcmd::parse_batt(line, len);
+                    if (!args.valid) {
+                        Serial.println(serialcmd::batt_help_text());
+                        break;
+                    }
+                    set_battery_override(args.auto_restore ? -1 : args.percent);
+                    // Пересчитываем состояние сразу, не дожидаясь секунды:
+                    // иначе команда «не сработала» — эффект виден только в
+                    // следующем кадре, а скрипт уже читает журнал.
+                    g_power_at_ms = 0;
+                    update_power();
+                    update_power_guard(true);
+                    Serial.printf("Serial: заряд %d %%, пороги %u/%u/%u\n", g_power.level,
+                        static_cast<unsigned>(g_settings.config().battery_warn_percent),
+                        static_cast<unsigned>(g_settings.config().battery_critical_percent),
+                        static_cast<unsigned>(g_settings.config().battery_shutdown_percent));
                     break;
                 }
                 case serialcmd::Kind::OtaReleases: {
