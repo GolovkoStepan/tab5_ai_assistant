@@ -113,7 +113,7 @@ uint8_t soft_actions_for(const ui::OtaScreen::View& view, ui::SoftAction* out, u
 {
     const bool has_rows = view.releases != nullptr && view.releases->count > 0;
     uint8_t n = 0;
-    const auto add = [&](ui::SoftAction a) {
+    const auto add = [&](const ui::SoftAction& a) {
         if (n < cap) out[n++] = a;
     };
 

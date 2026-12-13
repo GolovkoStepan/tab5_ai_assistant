@@ -1007,7 +1007,7 @@ void test_soft_state_and_modes()
     TEST_ASSERT_TRUE(serialcmd::parse_soft("soft full", 9).valid);
 }
 
-/// `soft tap <x> <y>` — тап по координатам.
+/// `soft tap <x> <y>` — тап по координатам панели.
 void test_soft_tap()
 {
     const serialcmd::SoftArgs a = serialcmd::parse_soft("soft tap 100 700", 16);
