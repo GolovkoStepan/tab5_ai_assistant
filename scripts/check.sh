@@ -133,6 +133,21 @@ check_tests() {
     rm -rf .pio/build/native
 }
 
+# Глифы шрифта: M5GFX рисует отсутствующий символ рамкой, и на плате это
+# выглядит квадратом. Так знак рубля попал в строку статуса (Р-073). Тесты на
+# хосте ui:: не собирают, а глазами ловится только на плате, поэтому проверка
+# отдельным шагом.
+check_font_glyphs() {
+    step "Глифы шрифта (efontJA_16)"
+
+    if python3 scripts/check_font_glyphs.py; then
+        ok "глифы шрифта"
+    else
+        fail "в строках интерфейса есть символ, которого нет в шрифте"
+        return 1
+    fi
+}
+
 check_cppcheck() {
     step "cppcheck"
 
@@ -262,6 +277,13 @@ run_docker() {
                  --inline-suppr --suppress=missingIncludeSystem -I include src/
         echo 'cppcheck: OK'
 
+        # Символы интерфейса против таблицы покрытия шрифта. Здесь, а не в
+        # тестах: ui:: в env:native не собирается, а M5GFX рисует отсутствующий
+        # глиф рамкой — квадрат на живой плате (Р-073).
+        echo '--- глифы шрифта ---'
+        python3 scripts/check_font_glyphs.py
+        echo 'глифы шрифта: OK'
+
         echo '--- тесты ---'
         pio test -e native
 
@@ -293,13 +315,14 @@ target="${1:-all}"
 case "$target" in
     format)   check_format ;;
     tests)    check_tests ;;
+    glyphs)   check_font_glyphs ;;
     cppcheck) check_cppcheck ;;
     build)    check_build ;;
     docker)   run_docker ;;
-    all)      check_format; check_tests; check_cppcheck; check_build ;;
+    all)      check_format; check_font_glyphs; check_tests; check_cppcheck; check_build ;;
     *)
         printf 'Неизвестная цель: %s\n' "$target" >&2
-        printf 'Цели: format, tests, cppcheck, build, docker, all\n' >&2
+        printf 'Цели: format, glyphs, tests, cppcheck, build, docker, all\n' >&2
         exit 1
         ;;
 esac

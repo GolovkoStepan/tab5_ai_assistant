@@ -23,6 +23,8 @@
     ./scripts/fake_api.py --mode denial429      # 429 «лимит трат» — повтора быть НЕ должно
     ./scripts/fake_api.py --mode ok             # контроль: поиск что-то нашёл
     ./scripts/fake_api.py --mode fat            # вызовы по 3.5 КБ: бюджет истории (Р-047)
+    ./scripts/fake_api.py --mode voicefail      # 400 на распознавание и синтез (v2.0.0)
+    ./scripts/fake_api.py --mode stthalluc      # распознавание с «Продолжение следует» (v2.0.0)
     ./scripts/fake_api.py --mode empty --port 8765
 
 Адрес на плате: `http://<ip ноутбука>:8765/api/v1`. Ставится командой
@@ -37,6 +39,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import sys
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -183,10 +186,108 @@ class Handler(BaseHTTPRequestHandler):
     mode = "empty"
     searches = 0
     mains = 0
+    stt = 0
+    tts = 0
     def log_message(self, fmt: str, *args) -> None:
         sys.stderr.write("[fake] " + fmt % args + "\n")
 
+    # --- Голос (v2.0.0) ---------------------------------------------------
+    #
+    # Два обмена, которые нельзя проверить вопросом к модели и которые стоят
+    # денег на живом RouterAI: распознавание и синтез. Здесь они бесплатны и
+    # воспроизводимы.
+    #
+    # STT отвечает текстом, как настоящий сервер (формат проверен 12.12.2026);
+    # TTS — сырым PCM 24 кГц/моно с синусоидой вместо речи: на слух слышно, что
+    # звук дошёл до динамика, а сравнение байт с записью не нужно. `voicefail`
+    # даёт 400 — проверка ветки отказа (неверный голос, лимит).
+
+    def do_audio_transcriptions(self) -> None:
+        Handler.stt += 1
+        body = self._read_json()
+        audio = (body.get("input_audio") or {}).get("data") or ""
+        sys.stderr.write(
+            "[fake] STT: модель=%s, язык=%s, base64=%d байт\n"
+            % (body.get("model"), body.get("language"), len(audio))
+        )
+        if Handler.mode == "voicefail":
+            self._json_error(400, "фальшивый отказ распознавания")
+            return
+        # `stthalluc` — ответ с галлюцинацией на тишине: Whisper дописывает
+        # титры к настоящему тексту. Живой API воспроизводит это не всегда и за
+        # деньги, а ветку чистки надо видеть на плате (13.12.2026).
+        if Handler.mode == "stthalluc":
+            text = "какая погода в москве. Продолжение следует"
+        else:
+            text = "проверка распознавания прошла успешно"
+        payload = json.dumps(
+            {
+                "text": text,
+                "usage": {"seconds": 3.2, "cost": 0.0012},
+            },
+            ensure_ascii=False,
+        ).encode("utf-8")
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(payload)))
+        self.end_headers()
+        self.wfile.write(payload)
+
+    def do_audio_speech(self) -> None:
+        Handler.tts += 1
+        body = self._read_json()
+        text = body.get("input") or ""
+        sys.stderr.write(
+            "[fake] TTS: модель=%s, голос=%s, формат=%s, текста %d байт\n"
+            % (body.get("model"), body.get("voice"), body.get("response_format"), len(text.encode("utf-8")))
+        )
+        if Handler.mode == "voicefail":
+            self._json_error(400, "фальшивый отказ синтеза")
+            return
+
+        # Четыре байта на период: 24 кГц даёт 1.05 с звука на 64 КБ. Громкость
+        # умеренная (8000 из 32767), чтобы не бить по ушам при проверке.
+        rate = 24000
+        seconds = 1.0
+        total = int(rate * seconds)
+        buf = bytearray(total * 2)
+        for i in range(total):
+            v = int(8000 * math.sin(2 * math.pi * 440 * i / rate))
+            buf[2 * i] = v & 0xFF
+            buf[2 * i + 1] = (v >> 8) & 0xFF
+        self.send_response(200)
+        self.send_header("Content-Type", "audio/pcm;rate=24000;channels=1")
+        self.send_header("Content-Length", str(len(buf)))
+        self.end_headers()
+        self.wfile.write(bytes(buf))
+
+    def _read_json(self) -> dict:
+        length = int(self.headers.get("Content-Length") or 0)
+        raw = self.rfile.read(length) if length else b"{}"
+        try:
+            return json.loads(raw)
+        except json.JSONDecodeError:
+            return {}
+
+    def _json_error(self, code: int, message: str) -> None:
+        payload = json.dumps({"error": {"message": message}}, ensure_ascii=False).encode("utf-8")
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(payload)))
+        self.end_headers()
+        self.wfile.write(payload)
+
     def do_POST(self) -> None:
+        # Голос разбирается по пути, а не по телу: у распознавания и синтеза
+        # разные форматы ответа, и «угадать по полям» значило бы разбирать
+        # вместо сервера прошивку.
+        if self.path.endswith("/audio/transcriptions"):
+            self.do_audio_transcriptions()
+            return
+        if self.path.endswith("/audio/speech"):
+            self.do_audio_speech()
+            return
+
         length = int(self.headers.get("Content-Length") or 0)
         raw = self.rfile.read(length) if length else b"{}"
         try:
@@ -286,7 +387,7 @@ def main() -> int:
     parser.add_argument(
         "--mode",
         default="empty",
-        choices=["empty", "error", "recover", "retry429", "denial429", "ok", "fat"],
+        choices=["empty", "error", "recover", "retry429", "denial429", "ok", "fat", "voicefail", "stthalluc"],
     )
     parser.add_argument("--port", type=int, default=8765)
     parser.add_argument("--host", default="0.0.0.0")

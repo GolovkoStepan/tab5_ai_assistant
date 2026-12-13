@@ -20,12 +20,16 @@
 #include "hw/clock.h"
 #include "ui/draw.h"
 #include "ui/tray.h"
+#include "util/audio_gate.h"
 #include "util/chat_history.h"
 #include "util/chat_measure.h"
 #include "util/chat_view.h"
 #include "util/format.h"
 #include "util/markdown.h"
 #include "util/offline.h"
+#include "util/status_line.h"
+#include "util/tts_text.h"
+#include "util/wav.h"
 
 namespace ui {
 namespace {
@@ -86,6 +90,9 @@ constexpr const char* kSystemPrompt =
     "Не выдумывай факты: если не уверен — прямо скажи об этом. "
     "Не используй эмодзи и другие пиктограммы: шрифт экрана их не поддерживает, "
     "вместо них рисуются пустые квадраты. "
+    // Знак рубля (₽, U+20BD) шрифт тоже не знает — вместо него рисуется
+    // квадрат (найдено владельцем на плате 12.12.2026, Р-073). Пиши «руб.».
+    "Денежные суммы пиши словом «руб.», а не знаком рубля: шрифт экрана его не знает. "
     // Разметку экран не понимает: markdown-звено «[mi.com](https://…)" видно
     // человеку как скобки и сырой адрес. Список источников устройство дописывает
     // к ответу само, поэтому модель, перечисляя ссылки, дублировала его — в треде
@@ -258,14 +265,20 @@ SearchSink* g_search_sink = nullptr;
 
 // --- Жизненный цикл ---------------------------------------------------------
 
-void ChatScreen::init(
-    hw::ApiClient& api, hw::ChatStore& store, hw::SettingsStore& settings, hw::WifiManager& wifi, hw::DocStore& docs)
+void ChatScreen::init(hw::ApiClient& api, hw::ChatStore& store, hw::SettingsStore& settings, hw::WifiManager& wifi,
+    hw::DocStore& docs, hw::AudioIn& mic, hw::AudioOut& speaker, hw::SpeechClient& speech)
 {
     _api = &api;
     _store = &store;
     _settings = &settings;
     _wifi = &wifi;
     _docs = &docs;
+
+    // Голосовые драйверы. Буферы (640 КБ записи и 2.8 МБ звука) они выделяют
+    // сами, при первом обращении: пока голосом не пользуются, PSRAM свободна.
+    _mic = &mic;
+    _speaker = &speaker;
+    _speech = &speech;
 
     // Тело запроса в PSRAM: история легко даёт десятки килобайт, а рядом с TLS
     // во внутренней RAM столько не найти.
@@ -335,6 +348,14 @@ void ChatScreen::init(
     _hist_arena = static_cast<char*>(heap_caps_malloc(inputhist::kArenaBytes, MALLOC_CAP_SPIRAM));
     if (_hist_arena == nullptr) _hist_arena = static_cast<char*>(malloc(inputhist::kArenaBytes));
     if (!inputhist::init(_hist, _hist_arena, inputhist::kArenaBytes)) _hist_arena = nullptr;
+
+    // Текст для синтеза речи: в PSRAM, потому что озвучивается ответ целиком
+    // (до 12 КБ до чистки). Выделяем один раз и держим: озвучка — частое
+    // действие, а `heap_caps_malloc` на 4 КБ в момент нажатия мог бы не найти
+    // места рядом с TLS-обменом.
+    _voice_text = static_cast<char*>(heap_caps_malloc(kVoiceTextCap, MALLOC_CAP_SPIRAM));
+    if (_voice_text == nullptr) _voice_text = static_cast<char*>(malloc(kVoiceTextCap));
+    if (_voice_text != nullptr) _voice_text[0] = '\0';
 
     // Слот истории вмещает ровно то, что влезает в поле ввода: иначе длинный
     // вопрос молча не запоминался бы, а человек не понял бы, почему Alt+↑ его
@@ -507,13 +528,16 @@ void ChatScreen::enter_mode(Mode m)
     if (_mode == m) return;
     _mode = m;
     _redraw_status = true;
+    // Строка подсказок говорит про текущий режим («Ctrl+E — стоп», «Esc —
+    // прервать»), поэтому при смене режима её надо перерисовать.
+    _redraw_hints = true;
 
     // Подсказка в пустом поле ввода зависит от режима: «Вопрос…» или «Ждите
     // ответа». Без этой перерисовки после ответа в поле оставалось «Ждите
     // ответа», пока пользователь не начнёт печатать.
     if (_input_len == 0) _redraw_input = true;
 
-    if (m == Mode::Sending) {
+    if (m == Mode::Sending || m == Mode::Transcribing || m == Mode::Speaking) {
         _wait_started = millis();
         _dots = -1;
         _wait_sec = -1;
@@ -522,7 +546,7 @@ void ChatScreen::enter_mode(Mode m)
 
     // Ушли из «думаю» — сообщение о повторе больше не актуально. Без сброса
     // строка «сервер занят · повтор 2 через 0 с» застыла бы и после ответа.
-    if (m != Mode::Sending) {
+    if (m != Mode::Sending && m != Mode::Searching) {
         _retry_attempt = 0;
         _retry_delay_s = 0;
         _retry_left_s = -1;
@@ -549,6 +573,11 @@ void ChatScreen::notice(const char* text)
 
 void ChatScreen::shutdown_save()
 {
+    // Голос перед выключением останавливаем первым: микрофон держит I2S, и
+    // «пишу» на мёртвой плате — это ещё и незакрытый порт. Ответ при этом не
+    // трогаем: его обработка ниже.
+    if (voice_busy()) cancel_voice();
+
     if (_mode == Mode::Idle) {
         // Ответа нет — дописывать нечего. Но если остался несохранённый хвост
         // (например, агентский ход уже завершил текст, а flush не прошёл),
@@ -585,7 +614,8 @@ void ChatScreen::fill_model_status(led::Status& s) const
 {
     // Подтверждение — не «модель работает»: светодиод не должен гореть синим,
     // пока ждём решения человека.
-    s.busy = _mode == Mode::Sending || _mode == Mode::Streaming || _mode == Mode::Searching;
+    s.busy = _mode == Mode::Sending || _mode == Mode::Streaming || _mode == Mode::Searching ||
+             _mode == Mode::Transcribing || _mode == Mode::Speaking;
     s.streaming = _mode == Mode::Streaming;
     // Пауза перед повтором: счётчик уже сброшен при выходе из Sending, но
     // пока идёт обратный отсчёт, режим всё ещё Sending.
@@ -638,6 +668,44 @@ bool ChatScreen::onKey(const hw::KeyEvent& ev)
         return false;
     }
 
+    // --- Голос (v2.0.0) ------------------------------------------------------
+    //
+    // Проверяются до режимных веток: подсказка обещает эти клавиши всегда, и
+    // Ctrl+E, нажатый во время ответа, должен ответить понятным отказом, а не
+    // молча умереть в раннем return (та же грабля, что Ctrl+H на экране OTA,
+    // Р-061).
+    //
+    // Ctrl+E — запись голосом. «у» — та же клавиша в ЙЦУКЕН. Одна клавиша на
+    // «начать» и «остановить и распознать»: у диктофона так же.
+    if (ev.ctrl && is_char(ev) && (strcmp(ev.utf8, "e") == 0 || strcmp(ev.utf8, "у") == 0)) {
+        if (_mode == Mode::Recording) {
+            end_voice();
+        } else {
+            begin_voice();
+        }
+        return false;
+    }
+
+    // Ctrl+P — озвучить последний ответ. «з» — та же клавиша в ЙЦУКЕН.
+    // «P» от Play. Нажатие во время звука останавливает его.
+    if (ev.ctrl && is_char(ev) && (strcmp(ev.utf8, "p") == 0 || strcmp(ev.utf8, "з") == 0)) {
+        if (_mode == Mode::Speaking) {
+            cancel_voice();
+        } else {
+            speak_answer();
+        }
+        return false;
+    }
+
+    // Esc во время любой голосовой работы — отмена. Проверяется до общего
+    // разбора режимов: иначе Esc ушёл бы в ветку «идёт ответ» и не нашёл там,
+    // что прерывать.
+    if ((_mode == Mode::Recording || _mode == Mode::Transcribing || _mode == Mode::Speaking) &&
+        ev.type == hw::KeyEvent::Type::Special && ev.special == keymap::Special::Escape) {
+        cancel_voice();
+        return false;
+    }
+
     // Подтверждение удаления агентом: Enter — удалить, Esc — отклонить. Всё
     // остальное игнорируется: вопрос необратимый, и случайная клавиша не
     // должна ни удалить файл, ни оставить агента без ответа.
@@ -651,6 +719,10 @@ bool ChatScreen::onKey(const hw::KeyEvent& ev)
     }
 
     if (_mode != Mode::Idle) {
+        // Голосовые режимы: Esc разобран выше, остальные клавиши ничего не
+        // делают — печатать во время записи нельзя, а Ctrl+N и Ctrl+R ждут.
+        if (_mode == Mode::Recording || _mode == Mode::Transcribing || _mode == Mode::Speaking) return false;
+
         // Пока идёт ответ, единственное осмысленное действие — прервать его.
         if (ev.type == hw::KeyEvent::Type::Special && ev.special == keymap::Special::Escape) {
             // Есть ли уже текст, решаем ДО finish_answer: он может выбросить
@@ -898,14 +970,526 @@ bool ChatScreen::onTouch(int x, int y)
     return true;
 }
 
+// --- Голос ------------------------------------------------------------------
+//
+// Запись, распознавание, синтез и воспроизведение. Правила, выстраданные
+// живьём (12.12.2026):
+//
+//  1. **Микрофон и динамик делят I2S_NUM_0.** `AudioIn::start()` останавливает
+//     динамик, `AudioOut::play()` поднимает его заново. Оба действия живут в
+//     драйверах, экран только следит за порядком: не начинать запись поверх
+//     звука и не играть поверх записи.
+//  2. **Запись уходит в поле ввода, а не в модель.** Распознанный текст — это
+//     черновик вопроса: человек видит, что его услышали, и правит опечатки
+//     перед отправкой. Отправлять сразу значило бы, что ошибка распознавания
+//     уходит в платный запрос без исправления.
+//  3. **Короткая запись и тишина не отправляются.** 0,3 с и уровень 0 — это
+//     щелчок клавиши, а не фраза; распознавание платное по минутам.
+//  4. **Озвучка — только готовый ответ.** Синтез недописанного текста стоил бы
+//     денег за половину фразы.
+
+bool ChatScreen::voice_ready(const char* what)
+{
+    if (_mic == nullptr || _speaker == nullptr || _speech == nullptr) {
+        fail("Голос не поднялся при запуске");
+        return false;
+    }
+    if (_settings == nullptr || _settings->secrets().api_key[0] == '\0') {
+        fail("Ключ API не задан — голос без него не работает");
+        return false;
+    }
+    if (_wifi == nullptr || !_wifi->connected()) {
+        if (_wifi != nullptr && !_wifi->radio_on()) {
+            fail("Wi-Fi выключен: «wifi on» по Serial или Ctrl+W");
+        } else {
+            fail("Нет Wi-Fi: Ctrl+W — настройка сети");
+        }
+        return false;
+    }
+    if (_voice_text == nullptr) {
+        char msg[96];
+        snprintf(msg, sizeof(msg), "Не хватило памяти, чтобы %s", what != nullptr ? what : "работать с голосом");
+        fail(msg);
+        return false;
+    }
+    return true;
+}
+
+bool ChatScreen::recording() const
+{
+    return _mode == Mode::Recording && _mic != nullptr && _mic->recording();
+}
+
+bool ChatScreen::voice_busy() const
+{
+    return _mode == Mode::Recording || _mode == Mode::Transcribing || _mode == Mode::Speaking;
+}
+
+bool ChatScreen::begin_voice()
+{
+    if (_mode != Mode::Idle) {
+        if (_mode == Mode::Recording) {
+            // Второе нажатие — остановка: одна клавиша на «начать» и «стоп»,
+            // как у диктофона. Человек не должен помнить две разные.
+            end_voice();
+            return true;
+        }
+        notice("Дождитесь ответа или нажмите Esc");
+        return false;
+    }
+    if (!voice_ready("записывать")) return false;
+
+    // Динамик мог ещё доигрывать прошлый ответ. Порт у него отнимает
+    // AudioIn::start(), но остановить надо явно: иначе динамик будет
+    // доигрывать в запись.
+    _speaker->stop();
+
+    char err[128];
+    if (!_mic->start(err, sizeof(err))) {
+        fail(err[0] != '\0' ? err : "Микрофон не начал запись");
+        return false;
+    }
+
+    _record_sec = -1;
+    _record_level = -1;
+    snprintf(_voice_status, sizeof(_voice_status), "запись");
+    enter_mode(Mode::Recording);
+    _error[0] = '\0';
+    _failed = false;
+    _redraw_error = true;
+    _redraw_input = true;
+    Serial.println("Голос: пишу (Ctrl+E — остановить и распознать)");
+    return true;
+}
+
+void ChatScreen::end_voice()
+{
+    if (_mode != Mode::Recording || _mic == nullptr) return;
+    submit_recording();
+}
+
+void ChatScreen::submit_recording()
+{
+    if (_mic == nullptr) return;
+
+    // Запись могла уже остановиться сама (буфер заполнен): stop() в этом
+    // случае ничего не делает, поэтому длину читаем после него.
+    _mic->stop();
+
+    // Тишина по краям — материал для галлюцинации: Whisper обучен на субтитрах
+    // к фильмам и на тишине «вспоминает» титры («Продолжение следует…», живая
+    // жалоба 13.12.2026). Тишина спереди и сзади срезается, и это ещё и
+    // дешевле — распознавание платное по минутам. Пик для `audio_gate` при этом
+    // считается по всей записи (peak_level не меняется), поэтому тишину в
+    // микрофоне обрезка не замаскирует: «в записи тихо» по-прежнему скажет
+    // audio_gate.
+    _mic->trim_silence();
+
+    const size_t wav_len = _mic->wav_len();
+    const size_t pcm_bytes = _mic->bytes();
+
+    if (pcm_bytes < hw::AudioIn::kMinPcmBytes) {
+        enter_mode(Mode::Idle);
+        notice("Слишком короткая запись — повторите и говорите ближе к микрофону");
+        _redraw_input = true;
+        return;
+    }
+
+    // Отправлять ли запись вообще — правило в util/audio_gate: длина и пик.
+    // Пик 1..2 — это шум комнаты, а не голос: раньше отправлялась и тишина,
+    // и за неё платили (12.12.2026: 3,9 с шума стоили 0,0014 ₽ и вернули
+    // пустой текст).
+    switch (audiogate::decide(pcm_bytes, hw::AudioIn::kMinPcmBytes, _mic->peak_level())) {
+    case audiogate::Verdict::TooShort:
+        enter_mode(Mode::Idle);
+        notice("Слишком короткая запись — повторите и говорите ближе к микрофону");
+        _redraw_input = true;
+        return;
+    case audiogate::Verdict::Silent:
+        enter_mode(Mode::Idle);
+        notice("В записи тишина — повторите и говорите ближе к микрофону");
+        _redraw_input = true;
+        return;
+    case audiogate::Verdict::Ok: break;
+    }
+
+    // Громкость — после решения «отправлять ли». Именно в этом порядке:
+    // `audio_gate` смотрит на исходный пик записи, и шум комнаты (уровень 2–3)
+    // он отсекает. Если нормализовать раньше, шум растянулся бы до полной
+    // шкалы и прошёл бы как речь. Живые записи платы тихие (3–4 % шкалы), и на
+    // таком сигнале распознаватель путает слова, а Whisper «додумывает»
+    // субтитры — проверено на 20 записях 13.12.2026.
+    _mic->normalize();
+
+    const settings::Config& cfg = _settings->config();
+    char err[160];
+    if (!_speech->start_stt(cfg.api_base_url, _settings->secrets().api_key, cfg.stt_model,
+            cfg.stt_language[0] != '\0' ? cfg.stt_language : nullptr, _mic->wav(), wav_len, err, sizeof(err))) {
+        enter_mode(Mode::Idle);
+        fail(err[0] != '\0' ? err : "Распознавание не началось");
+        _redraw_input = true;
+        return;
+    }
+
+    snprintf(_voice_status, sizeof(_voice_status), "распознаю %.1f с", static_cast<double>(_mic->seconds()));
+    enter_mode(Mode::Transcribing);
+    _redraw_input = true;
+    Serial.printf("Голос: запись %.2f с ушла на распознавание (%u байт WAV)\n", static_cast<double>(_mic->seconds()),
+        static_cast<unsigned>(wav_len));
+}
+
+void ChatScreen::finish_transcribe()
+{
+    if (_speech == nullptr) {
+        enter_mode(Mode::Idle);
+        return;
+    }
+
+    const stt::Result& r = _speech->stt_result();
+
+    // Стоимость и длительность копятся за сессию: голос платный по минутам,
+    // и «сколько стоило» должно быть видно там же, где токены.
+    _voice_cost_milli += static_cast<long>(r.cost * 1000.0f + 0.5f);
+    _voice_seconds_centi += static_cast<long>(r.seconds * 100.0f + 0.5f);
+
+    const char* text = r.text != nullptr ? r.text : "";
+    if (r.text_len == 0) {
+        enter_mode(Mode::Idle);
+        notice("Ничего не расслышал — повторите");
+        _redraw_input = true;
+        _redraw_status = true;
+        return;
+    }
+
+    // Текст кладём в поле ввода, а не отправляем: человек правит распознанное.
+    //
+    // Если в поле уже что-то было (человек набрал половину вопроса, потом
+    // решил договорить), дописываем через пробел, а не затираем.
+    size_t used = _input_len;
+    if (used > 0 && _input[used - 1] != ' ') {
+        if (used + 1 < sizeof(_input)) {
+            _input[used++] = ' ';
+            _input[used] = '\0';
+        }
+    }
+    size_t room = sizeof(_input) - 1 - used;
+    size_t n = r.text_len < room ? r.text_len : room;
+    // Не рвать кириллицу на середине символа.
+    while (n > 0 && n < r.text_len && (static_cast<unsigned char>(text[n]) & 0xC0) == 0x80)
+        --n;
+    memcpy(_input + used, text, n);
+    used += n;
+    _input[used] = '\0';
+    _input_len = used;
+
+    enter_mode(Mode::Idle);
+    if (n < r.text_len) notice("Распознанный текст не поместился в поле ввода целиком");
+    _redraw_input = true;
+    _redraw_status = true;
+    // Сам текст в журнал: «распознано 156 байт» не отвечает на вопрос, ЧТО
+    // услышано, а приёмка идёт скриптом и глазами в поле не посмотрит.
+    Serial.printf("Голос: в поле ввода %u байт распознанного: %s\n", static_cast<unsigned>(n), _input);
+}
+
+bool ChatScreen::speak_answer()
+{
+    if (_mode != Mode::Idle) {
+        if (_mode == Mode::Speaking) {
+            cancel_voice();
+            return true;
+        }
+        notice("Дождитесь ответа или нажмите Esc");
+        return false;
+    }
+    if (_store == nullptr) return false;
+
+    // Последнее сообщение модели с текстом: после ответа в треде мог оказаться
+    // результат инструмента, и озвучивать его незачем.
+    const hw::ChatMessage* answer = nullptr;
+    for (size_t i = _store->count(); i > 0; --i) {
+        const hw::ChatMessage& m = _store->at(i - 1);
+        if (m.role == api::Role::Assistant && m.content != nullptr && m.content_len > 0) {
+            answer = &m;
+            break;
+        }
+    }
+    if (answer == nullptr) {
+        notice("Озвучивать нечего: ответа в треде нет");
+        return false;
+    }
+    return begin_speak(answer->content, answer->content_len);
+}
+
+bool ChatScreen::speak_text(const char* text, size_t len)
+{
+    if (_mode != Mode::Idle) {
+        notice("Дождитесь ответа или нажмите Esc");
+        return false;
+    }
+    if (text == nullptr || len == 0) {
+        notice("Нечего произносить");
+        return false;
+    }
+    return begin_speak(text, len);
+}
+
+bool ChatScreen::begin_speak(const char* text, size_t len)
+{
+    if (!voice_ready("озвучивать")) return false;
+    if (_voice_text == nullptr || _speaker == nullptr) return false;
+
+    // Чистка текста перед синтезом — в util/tts_text (разметка, «Источники:»,
+    // обрезка по предложению). Здесь только вызов и проверка результата.
+    const size_t clean_len = ttstext::prepare(text, len, 0, _voice_text, kVoiceTextCap);
+    if (clean_len == 0) {
+        notice("В ответе нет текста, который стоит произносить");
+        return false;
+    }
+
+    size_t cap = 0;
+    int16_t* buf = _speaker->buffer(&cap);
+    if (buf == nullptr || cap < 2048) {
+        fail("Не хватило PSRAM под звук");
+        return false;
+    }
+
+    const settings::Config& cfg = _settings->config();
+
+    _speak_sec = -1;
+    _speak_percent = -1;
+    _speak_recv_sec = -1;
+
+    char err[160];
+    // Формат — PCM: mp3-декодера на плате нет, а WAV у RouterAI с формально
+    // неверными длинами (см. util/wav). Сырой PCM по Content-Type и берём.
+    //
+    // start_tts() только собирает тело запроса: сеть начинается в следующем
+    // tick(). Это и позволяет показать статус ДО задержки.
+    if (!_speech->start_tts(cfg.api_base_url, _settings->secrets().api_key, cfg.tts_model, cfg.tts_voice, _voice_text,
+            clean_len, tts::Format::Pcm, reinterpret_cast<uint8_t*>(buf), cap, err, sizeof(err))) {
+        fail(err[0] != '\0' ? err : "Синтез не начался");
+        return false;
+    }
+
+    snprintf(_voice_status, sizeof(_voice_status), "готовлю озвучку");
+    enter_mode(Mode::Speaking);
+    _redraw_status = true;
+    _redraw_input = true;
+
+    // Кадр — прямо здесь, до возврата в loop(). Почему не «флаг и как обычно»:
+    // В loop() порядок «сначала tick(), потом draw()», а первый tick() голоса
+    // поднимает TLS и ждёт ответа — живой замер 12.12.2026: 3,1 с на короткой
+    // фразе, 9,6 с на длинном ответе. Без этой перерисовки «готовлю озвучку»
+    // появлялось бы только ПОСЛЕ ответа, вместе с первым звуком, и нажатие
+    // `Ctrl+P` выглядело бы проглоченным (Р-075).
+    draw();
+    // В журнал: «нажал и ничего не произошло» иначе не отделить от «кадр не
+    // успел». Строка идёт ДО сетевого ожидания — по ней приёмка видит, что
+    // экран обновился раньше ответа сервера.
+    Serial.println("Голос: на экране «готовлю озвучку», жду синтез");
+
+    // Громкость из настроек: 0..100 % переводим в шкалу M5Unified 0..255.
+    // В журнал — с числом: без него «громкость не применилась» на слух
+    // неотличима от «звук тихий», а приёмка идёт скриптом.
+    const unsigned vol = static_cast<unsigned>(cfg.tts_volume_percent);
+    _speaker->set_volume(static_cast<uint8_t>(vol * 255 / 100));
+    Serial.printf("Голос: громкость озвучки %u %%\n", vol);
+
+    _error[0] = '\0';
+    _failed = false;
+    _redraw_error = true;
+    Serial.printf("Голос: синтез %u байт текста\n", static_cast<unsigned>(clean_len));
+    return true;
+}
+
+void ChatScreen::finish_speak()
+{
+    if (_speech == nullptr || _speaker == nullptr) {
+        enter_mode(Mode::Idle);
+        return;
+    }
+
+    const size_t bytes = _speech->audio_bytes();
+    if (bytes == 0) {
+        enter_mode(Mode::Idle);
+        fail("Синтез вернул пустой звук");
+        return;
+    }
+
+    char err[128];
+    if (!_speaker->play(bytes, _speech->audio_rate(), _speech->audio_channels(), err, sizeof(err))) {
+        enter_mode(Mode::Idle);
+        fail(err[0] != '\0' ? err : "Динамик не принял звук");
+        return;
+    }
+
+    _speak_sec = -1;
+    _speak_percent = -1;
+    snprintf(_voice_status, sizeof(_voice_status), "говорю");
+    // Режим уже Speaking: синтез и воспроизведение — одна фаза для человека.
+    _redraw_status = true;
+    // Звук оборван буфером — говорим об этом: «ответ читается не до конца» —
+    // это не дефект динамика, и без оговорки человек искал бы пропавший хвост.
+    if (_speech->truncated()) notice("Звук длиннее минуты — хвост ответа отброшен, он есть на экране");
+    // Длительность — в double ДО деления: `bytes / (rate*ch*2)` в целых
+    // давала 0 для всего короче секунды («играю 0.0 с» на нормальном звуке).
+    const size_t bytes_per_s = static_cast<size_t>(_speech->audio_rate()) * _speech->audio_channels() * 2;
+    Serial.printf(
+        "Голос: играю %.1f с\n", bytes_per_s > 0 ? static_cast<double>(bytes) / static_cast<double>(bytes_per_s) : 0.0);
+}
+
+// --- Голос ------------------------------------------------------------------
+void ChatScreen::cancel_voice()
+{
+    const Mode was = _mode;
+
+    if (_mic != nullptr && _mic->recording()) _mic->stop();
+    if (_speech != nullptr && _speech->busy()) _speech->cancel();
+    if (_speaker != nullptr) _speaker->stop();
+
+    if (was == Mode::Recording || was == Mode::Transcribing || was == Mode::Speaking) {
+        enter_mode(Mode::Idle);
+        _redraw_input = true;
+        if (was == Mode::Recording) {
+            notice("Запись отменена");
+            // В журнал: приёмка Esc по Serial иначе видит только «запись
+            // остановлена» и не отличает отмену от обычного конца записи.
+            Serial.println("Голос: запись отменена по Esc, на распознавание не ушла");
+        }
+        if (was == Mode::Transcribing) {
+            notice("Распознавание отменено");
+            Serial.println("Голос: распознавание отменено по Esc");
+        }
+        if (was == Mode::Speaking) {
+            notice("Озвучка остановлена");
+            Serial.println("Голос: озвучка остановлена по Esc");
+        }
+    }
+}
+
+void ChatScreen::tick_voice_wait()
+{
+    const unsigned long elapsed = millis() - _wait_started;
+    const int dots = (elapsed / 400) % 4;
+    const int sec = static_cast<int>(elapsed / 1000);
+    if (dots != _dots || sec != _wait_sec) {
+        _dots = dots;
+        _wait_sec = sec;
+        _redraw_status = true;
+    }
+}
+
+void ChatScreen::tick_voice()
+{
+    if (_mic == nullptr || _speaker == nullptr || _speech == nullptr) return;
+
+    // --- Запись ---
+    if (_mode == Mode::Recording) {
+        _mic->tick();
+        if (!_mic->recording()) {
+            // Буфер заполнился — запись остановилась сама. Отправляем: человек
+            // уже сказал всё, что мог, и терять это нельзя.
+            submit_recording();
+            return;
+        }
+        // Индикатор трогаем только при смене секунды или уровня: строка
+        // статуса перерисовывается на каждое изменение, а 10 раз в секунду
+        // это мерцание.
+        const int sec = static_cast<int>(_mic->seconds() * 10.0f);
+        const int level = _mic->level();
+        const int bucket = level / 10;
+        if (sec != _record_sec || bucket != _record_level) {
+            _record_sec = sec;
+            _record_level = bucket;
+            _redraw_status = true;
+        }
+        return;
+    }
+
+    // --- Распознавание ---
+    if (_mode == Mode::Transcribing) {
+        _speech->tick();
+        if (_speech->state() == hw::SpeechClient::State::Done) {
+            finish_transcribe();
+            return;
+        }
+        if (_speech->state() == hw::SpeechClient::State::Failed) {
+            enter_mode(Mode::Idle);
+            fail(_speech->error());
+            _redraw_input = true;
+            _redraw_status = true;
+            return;
+        }
+        // Секунды ожидания и точки: распознавание идёт 1.7–3 с, и «висит» без
+        // цифры читалось бы как зависание. Точки считаем здесь, а не в общем
+        // tick(): голосовые режимы выходят из него раньше, и `_dots` остался
+        // бы -1 — строка стояла бы без движения.
+        tick_voice_wait();
+        return;
+    }
+
+    // --- Синтез и воспроизведение ---
+    if (_mode == Mode::Speaking) {
+        if (_speech->busy() || _speech->state() == hw::SpeechClient::State::Connecting) {
+            // Первый tick() — блокирующий: TLS-рукопожатие и ожидание ответа
+            // (живой замер 12.12.2026: 3,1 с на короткой фразе, 9,6 с на
+            // длинном ответе). В loop() tick() идёт ДО draw(), поэтому без
+            // этого кадра «готовлю озвучку» появилось бы вместе с первым
+            // звуком — нажатие `Ctrl+P` выглядело бы проглоченным (Р-075).
+            // Обычно кадр уже нарисован в begin_speak(); эта страховка — для
+            // путей, где озвучка начинается из самого tick() (автоозвучка).
+            if (_speech->state() == hw::SpeechClient::State::Connecting && dirty()) draw();
+            _speech->tick();
+            if (_speech->state() == hw::SpeechClient::State::Done) {
+                finish_speak();
+                return;
+            }
+            if (_speech->state() == hw::SpeechClient::State::Failed) {
+                enter_mode(Mode::Idle);
+                fail(_speech->error());
+                return;
+            }
+            // Первые байты звука: «сервер думает» становится «сервер отдаёт» —
+            // для человека это разные ожидания, и второе уже не бесконечное.
+            // Проверяем по факту приёма, а не по счётчику секунд: короткая
+            // фраза («Привет» — 42 КБ) и секунды не наберёт.
+            if (_speech->received() > 0 && strcmp(_voice_status, "готовлю озвучку") == 0) {
+                snprintf(_voice_status, sizeof(_voice_status), "синтезирую");
+                _redraw_status = true;
+            }
+            // Сколько звука уже пришло — по крупным ступеням: порция 1 КБ это
+            // 21 мс звука, и счётчик менялся бы полсотни раз в секунду —
+            // цифры завертелись бы, а пользы ноль. 48 КБ — примерно секунда
+            // речи, то есть счётчик тикает вместе с секундами ожидания.
+            static constexpr size_t kRecvStepBytes = 48 * 1024;
+            const int recv_sec = static_cast<int>(_speech->received() / kRecvStepBytes);
+            if (recv_sec != _speak_recv_sec) {
+                _speak_recv_sec = recv_sec;
+                _redraw_status = true;
+            }
+            tick_voice_wait();
+            return;
+        }
+
+        // Синтез закончился, идёт звук. Конец ловит драйвер: после него порт
+        // I2S свободен, и можно снова писать в микрофон.
+        _speaker->tick();
+        if (!_speaker->playing()) {
+            enter_mode(Mode::Idle);
+            _redraw_status = true;
+            return;
+        }
+        const int percent = static_cast<int>(_speaker->progress() * 100.0f);
+        if (percent != _speak_percent) {
+            _speak_percent = percent;
+            _redraw_status = true;
+        }
+    }
+}
+
 // --- Отправка ---------------------------------------------------------------
 
 /// Отправить вопрос, пришедший извне (команда `ask` по Serial).
-///
-/// Путь тот же, что у набранного текста: кладём в буфер ввода и зовём
-/// send_question(). Отдельной ветки отправки нет намеренно — иначе проверки
-/// «нет Wi-Fi», «нет ключа», «идёт ответ» пришлось бы повторять, и они бы
-/// разъехались.
 bool ChatScreen::ask(const char* text, size_t len)
 {
     if (text == nullptr || len == 0) {
@@ -934,7 +1518,13 @@ bool ChatScreen::ask(const char* text, size_t len)
 
 bool ChatScreen::send_question()
 {
-    if (_mode != Mode::Idle) return false;
+    if (_mode != Mode::Idle) {
+        // Совсем другой отказ, чем «дождитесь ответа»: человек записывает
+        // вопрос или слушает ответ, и Enter посреди записи не должен ни
+        // отправлять половину, ни глотать нажатие молча.
+        if (voice_busy()) notice("Идёт голосовая работа: Esc — прервать");
+        return false;
+    }
     if (_input_len == 0) {
         notice("Введите вопрос");
         return false;
@@ -1254,6 +1844,14 @@ void ChatScreen::finish_answer(bool ok, const char* reason)
     enter_mode(Mode::Idle);
     _redraw_feed = true;
     _redraw_status = true;
+
+    // Автоозвучка (v2.0.0): если включена, ответ зачитывается сам. Взводим
+    // флаг, а озвучку начинаем из tick(): здесь мы внутри разбора конца хода,
+    // а begin_speak() поднимает сеть и динамик — ему место в кадре, не в
+    // обработчике.
+    if (ok && _settings != nullptr && _settings->config().tts_enabled && _store->count() > 0) {
+        _speak_after_answer = true;
+    }
 }
 
 void ChatScreen::append_web_sources()
@@ -2039,6 +2637,15 @@ void ChatScreen::finish_search()
 
 void ChatScreen::tick()
 {
+    // Голос продвигается первым и независимо от модели: распознавание может
+    // идти, пока ответ уже пришёл, а звук доигрывает, когда тред давно свободен.
+    tick_voice();
+
+    // Голосовые режимы исключают ответ модели (проверки в begin_voice и
+    // send_question), поэтому дальше идти незачем: индикатор «думаю…» и
+    // счётчики секунд ответа в них не про этот обмен.
+    if (voice_busy()) return;
+
     if (_api == nullptr) return;
 
     _api->tick();
@@ -2087,6 +2694,12 @@ void ChatScreen::tick()
     // внутри on_finished() переинициализировал бы парсер под работающим feed().
     if (_turn_ended) {
         handle_turn_end();
+        // Автоозвучка взведена в finish_answer: ход закончился, текст в треде
+        // и не изменится. Начинаем здесь, в кадре, а не из обработчика.
+        if (_speak_after_answer && _mode == Mode::Idle) {
+            _speak_after_answer = false;
+            speak_answer();
+        }
         if (_mode == Mode::Idle) return;
     }
 
@@ -2138,7 +2751,8 @@ void ChatScreen::tick()
 
 bool ChatScreen::dirty() const
 {
-    return _redraw_all || _redraw_title || _redraw_feed || _redraw_input || _redraw_status || _redraw_error;
+    return _redraw_all || _redraw_title || _redraw_feed || _redraw_input || _redraw_status || _redraw_error ||
+           _redraw_hints;
 }
 
 // --- События ответа ---------------------------------------------------------
@@ -2377,7 +2991,7 @@ void ChatScreen::draw()
     if (_redraw_all) {
         _redraw_all = false;
         _redraw_title = _redraw_feed = _redraw_input = false;
-        _redraw_status = _redraw_error = false;
+        _redraw_status = _redraw_error = _redraw_hints = false;
 
         draw_all();
         return;
@@ -2403,11 +3017,20 @@ void ChatScreen::draw()
         _redraw_error = false;
         draw_error();
     }
+    if (_redraw_hints) {
+        _redraw_hints = false;
+        draw_hints();
+    }
 }
 
 void ChatScreen::draw_all()
 {
     M5.Display.fillScreen(TFT_BLACK);
+    // После fillScreen на экране пусто: кэш «что уже нарисовано» стал бы
+    // враньём, и первая же частичная перерисовка статуса не стёрла бы хвост
+    // прежней строки.
+    _status_left[0] = '\0';
+    _status_right[0] = '\0';
     draw_title();
     draw_feed();
     draw_input_field();
@@ -2706,11 +3329,19 @@ void ChatScreen::draw_input_field()
 
     if (_input_len == 0) {
         if (_mode == Mode::Idle) {
-            ui::text("Вопрос…", text_x, text_y, kColorFaint);
+            ui::text("Вопрос…  (Ctrl+E — голосом)", text_x, text_y, kColorFaint);
         } else if (_mode == Mode::Confirming) {
             ui::text("Подтвердите удаление: Enter или Esc", text_x, text_y, kColorPartial);
         } else if (_mode == Mode::Searching) {
             ui::text("Ищу в интернете · Esc — прервать", text_x, text_y, kColorPartial);
+        } else if (_mode == Mode::Recording) {
+            // Здесь не уровень (он в строке статуса), а что делать дальше:
+            // человек смотрит на поле, набирая, и подсказка должна быть там.
+            ui::text("Говорите · Ctrl+E — остановить и распознать · Esc — отмена", text_x, text_y, kColorPartial);
+        } else if (_mode == Mode::Transcribing) {
+            ui::text("Распознаю запись · Esc — прервать", text_x, text_y, kColorPartial);
+        } else if (_mode == Mode::Speaking) {
+            ui::text("Говорю ответ · Esc — остановить", text_x, text_y, kColorPartial);
         } else {
             ui::text("Ждите ответа · Esc — прервать", text_x, text_y, kColorFaint);
         }
@@ -2752,8 +3383,6 @@ void ChatScreen::draw_input_field()
 
 void ChatScreen::draw_status()
 {
-    M5.Display.fillRect(0, kStatusY, M5.Display.width(), kLineH + 2, TFT_BLACK);
-
     char left[128];
     switch (_mode) {
     case Mode::Idle:
@@ -2818,21 +3447,161 @@ void ChatScreen::draw_status()
         break;
 
     case Mode::Confirming: snprintf(left, sizeof(left), "ждёт подтверждения"); break;
-    }
 
-    if (left[0] != '\0') ui::text(left, kMarginX, kStatusY, kColorAssistant);
+    // --- Голос (v2.0.0) ---
+    case Mode::Recording: {
+        // Уровень — полоской из блоков: цифры «37 %» человек не сопоставит с
+        // тем, слышит ли его микрофон, а заполнение сразу отвечает на вопрос
+        // «говорю ли я достаточно громко».
+        //
+        // Секунды с десятыми: запись обновляет строку десять раз в секунду, и
+        // целые секунды прыгали бы сразу на единицу, оставляя индикатор
+        // неподвижным между ними. Десятые — те же, по которым решается,
+        // обновлять ли строку (tick_voice).
+        const unsigned level = _mic != nullptr ? _mic->level() : 0;
+        const float sec = _mic != nullptr ? _mic->seconds() : 0.0f;
+        const int tenths = static_cast<int>(sec * 10.0f);
+        const int blocks = static_cast<int>(level / 10);  // 0..10
+        char bar[12];
+        for (int i = 0; i < 10; ++i)
+            bar[i] = i < blocks ? '|' : '.';
+        bar[10] = '\0';
+        snprintf(left, sizeof(left), "запись %d.%d с  [%s]  Ctrl+E — стоп", tenths / 10, tenths % 10, bar);
+        break;
+    }
+    case Mode::Transcribing: {
+        static const char* const kDots[] = {"", ".", "..", "..."};
+        const int d = _dots >= 0 && _dots <= 3 ? _dots : 0;
+        snprintf(left, sizeof(left), "%s%s  %d с", _voice_status[0] != '\0' ? _voice_status : "распознаю", kDots[d],
+            _wait_sec > 0 ? _wait_sec : 0);
+        break;
+    }
+    case Mode::Speaking:
+        if (_speech != nullptr && _speech->busy()) {
+            static const char* const kDots[] = {"", ".", "..", "..."};
+            const int d = _dots >= 0 && _dots <= 3 ? _dots : 0;
+            // Сколько звука уже пришло: на длинном ответе синтез идёт до 10 с,
+            // и счётчик показывает, что работа идёт, а не что плата повисла.
+            // Секунд ожидания мало: «9 с» без байт не отличить от «сервер
+            // молчит». Шаг тот же, что в tick_voice (48 КБ ≈ секунда речи):
+            // мельче — цифры завертелись бы.
+            static constexpr size_t kRecvStepBytes = 48 * 1024;
+            const int recv_sec = static_cast<int>(_speech->received() / kRecvStepBytes);
+            if (recv_sec > 0) {
+                snprintf(left, sizeof(left), "%s%s  %d с · звука %d с",
+                    _voice_status[0] != '\0' ? _voice_status : "синтезирую", kDots[d], _wait_sec > 0 ? _wait_sec : 0,
+                    recv_sec);
+            } else {
+                // Звука ещё нет. Секунд здесь СОЗНАТЕЛЬНО нет: пока сервер
+                // синтезирует, `HTTPClient::POST` блокирует кадр, и счётчик
+                // стоял бы на «0 с» всё это время — то есть выглядел бы
+                // зависшим (проверено на плате 12.12.2026). Точки тоже не
+                // двигались бы. Поэтому вместо счётчика — что происходит.
+                snprintf(left, sizeof(left), "%s · сервер синтезирует фразу",
+                    _voice_status[0] != '\0' ? _voice_status : "готовлю озвучку");
+            }
+        } else {
+            // Идёт звук — показываем прогресс. Он движется и без нас: полоска
+            // говорит, что плата не зависла, а честно играет.
+            const int percent = _speaker != nullptr ? static_cast<int>(_speaker->progress() * 100.0f) : 0;
+            snprintf(left, sizeof(left), "говорю  %d %%  ·  Esc — стоп", percent);
+        }
+        break;
+    }
 
     // Токены: последний ответ и сумма за сессию. Считать их самому не нужно —
     // сервер присылает usage в конце потока.
-    char right[160];
+    //
+    // Голос (v2.0.0) в той же строке справа: он платный по минутам, и «сколько
+    // стоило» надо видеть рядом с токенами, иначе распознавание выглядит
+    // бесплатным. Копейки — в тысячных рубля, иначе 0,0021 руб. показывалось бы
+    // как «0 руб.».
+    //
+    // Знак рубля `₽` (U+20BD) здесь стоять не может: в `efontJA_16` его нет, а
+    // отсутствующий символ M5GFX рисует рамкой — на плате это выглядело
+    // квадратом (найдено владельцем 12.12.2026, Р-073). Из денежных знаков
+    // шрифт знает только `€` и `¥`. Поэтому «руб.», как в сообщении о лимите
+    // трат. То же правило про эмодзи и блочные глифы — см. `ui::font()`.
+    char right[256];
     char last[24];
     char session[24];
     const long in = _answer.input_tokens;
     const long out = _answer.output_tokens;
     format_tokens(static_cast<unsigned long>(in + out), last, sizeof(last));
     format_tokens(static_cast<unsigned long>(_session_input + _session_output), session, sizeof(session));
-    snprintf(right, sizeof(right), "токены: %s (ответ) · %s (сессия)", last, session);
-    ui::text_right(right, M5.Display.width() - kMarginX, kStatusY, kColorFaint);
+    if (_voice_seconds_centi > 0) {
+        snprintf(right, sizeof(right), "токены: %s (ответ) · %s (сессия) · голос: %ld.%02ld с, %ld.%03ld руб.", last,
+            session, _voice_seconds_centi / 100, _voice_seconds_centi % 100, _voice_cost_milli / 1000,
+            _voice_cost_milli % 1000);
+    } else {
+        snprintf(right, sizeof(right), "токены: %s (ответ) · %s (сессия)", last, session);
+    }
+
+    draw_status_line(left, right);
+}
+
+void ChatScreen::draw_status_line(const char* left, const char* right)
+{
+    const int width = M5.Display.width();
+    const int x_right = width - kMarginX;
+    const int usable = x_right - kMarginX;  // от kMarginX до правого края
+
+    M5.Display.setFont(ui::font());
+
+    // Кэш держит НАРИСОВАННОЕ, а не запрошенное: иначе следующая перерисовка
+    // мерила бы полную строку и стирала больше, чем на экране.
+    char lshow[sizeof(_status_left)];
+    char rshow[sizeof(_status_right)];
+    char scratch[sizeof(_status_right)];
+
+    // Ширины: левому блоку отдаём не больше 55 % поля, правому (токены и
+    // стоимость голоса) — остальное. Оба режутся по пиксельной ширине с «…».
+    // Доли нужны, чтобы блоки не наезжали друг на друга: правый прижат к
+    // правому краю, левый рисуется последним и закрасил бы его. В обычном
+    // состоянии (40–60 символов в каждом) запас есть, обрезка не срабатывает.
+    const int gap = kMarginX;
+    int left_cap = (usable - gap) * 55 / 100;
+    if (left_cap < 0) left_cap = 0;
+
+    snprintf(lshow, sizeof(lshow), "%s", left);
+    if (lshow[0] != '\0' && M5.Display.textWidth(lshow) > left_cap) {
+        snprintf(lshow, sizeof(lshow), "%s", ui::fit_width(left, left_cap, scratch, sizeof(scratch)));
+    }
+    const int lw = M5.Display.textWidth(lshow);
+
+    int right_room = usable - lw - gap;
+    if (right_room < 0) right_room = 0;
+    snprintf(rshow, sizeof(rshow), "%s", right);
+    if (rshow[0] != '\0' && M5.Display.textWidth(rshow) > right_room) {
+        snprintf(rshow, sizeof(rshow), "%s", ui::fit_width(right, right_room, scratch, sizeof(scratch)));
+    }
+    const int rw = M5.Display.textWidth(rshow);
+
+    // Стираем и рисуем только изменившийся кусок. Полная заливка 1280 px на
+    // каждое обновление давала чёрный кадр поверх текста: запись обновляет
+    // статус десять раз в секунду, воспроизведение — на каждый процент (та же
+    // грабля, что Р-062 в экране обновления).
+    //
+    // Текст рисуется ПОВЕРХ старого с чёрным фоном (ui::text закрашивает ячейки
+    // глифов), поэтому заливка нужна только под хвостом прежней строки, который
+    // новый текст не накрыл. Заливка «всё, потом текст» и была причиной
+    // мерцания.
+    //
+    // Где именно эти хвосты и как они не должны залезать друг на друга —
+    // правило в util/status_line (8 тестов). Здесь только рисование.
+    const int old_left_w = _status_left[0] != '\0' ? M5.Display.textWidth(_status_left) : 0;
+    const int old_right_w = _status_right[0] != '\0' ? M5.Display.textWidth(_status_right) : 0;
+    const statusline::Plan tail = statusline::plan(kMarginX, x_right, old_left_w, lw, old_right_w, rw);
+
+    if (tail.left_tail.w > 0) M5.Display.fillRect(tail.left_tail.x, kStatusY, tail.left_tail.w, kLineH + 2, TFT_BLACK);
+    if (tail.right_tail.w > 0)
+        M5.Display.fillRect(tail.right_tail.x, kStatusY, tail.right_tail.w, kLineH + 2, TFT_BLACK);
+
+    if (rw > 0 && strcmp(rshow, _status_right) != 0) ui::text_right(rshow, x_right, kStatusY, kColorFaint);
+    if (lw > 0 && strcmp(lshow, _status_left) != 0) ui::text(lshow, kMarginX, kStatusY, kColorAssistant);
+
+    snprintf(_status_left, sizeof(_status_left), "%s", lshow);
+    snprintf(_status_right, sizeof(_status_right), "%s", rshow);
 }
 
 void ChatScreen::draw_error()
@@ -2890,7 +3659,17 @@ void ChatScreen::draw_hints()
         ui::text("Удаление необратимо · Enter — удалить · Esc — отмена", kMarginX, ui::kHintY, kColorPartial);
         return;
     }
-    ui::text("Enter — отправить · ↑↓ — прокрутка · Alt+↑↓ — история · Ctrl+S — в архив · Ctrl+M — меню", kMarginX,
+    if (_mode == Mode::Recording) {
+        // Остановка — та же клавиша, что и начало: подсказка обязана это
+        // сказать, иначе человек ищет «стоп» там, где его нет.
+        ui::text("Ctrl+E — остановить и распознать · Esc — отмена записи", kMarginX, ui::kHintY, kColorPartial);
+        return;
+    }
+    if (_mode == Mode::Transcribing || _mode == Mode::Speaking) {
+        ui::text("Esc — прервать голосовую работу", kMarginX, ui::kHintY, kColorPartial);
+        return;
+    }
+    ui::text("Enter — отправить · ↑↓ — прокрутка · Ctrl+E — голосом · Ctrl+P — озвучить · Ctrl+M — меню", kMarginX,
         ui::kHintY, kColorFaint);
 }
 

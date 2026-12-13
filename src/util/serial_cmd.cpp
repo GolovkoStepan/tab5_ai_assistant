@@ -167,6 +167,55 @@ Kind parse(const char* line, size_t len, const char** out_text, size_t* out_len)
     // не помещается.
     if (starts_with_ci(s, n, "batt") && (n == 4 || is_space(s[4]))) return Kind::Battery;
 
+    // `key …` — синтетическое нажатие клавиши (v2.0.0). Голосовые Ctrl+E и
+    // Ctrl+P живут только в `onKey`, и без этой команды их приёмка требовала бы
+    // человека у платы — то есть не была бы повторяемой. Разбор — в parse_key.
+    if (starts_with_ci(s, n, "key") && (n == 3 || is_space(s[3]))) return Kind::Key;
+
+    // `stt`, `stt end` — запись голосом без клавиатуры (v2.0.0). Нужны тому же
+    // классу приёмки, что `ask`: у Ctrl+E нет способа нажатия из скрипта, а
+    // распознавание проверяется именно полным кругом «сказал — текст в поле».
+    if (starts_with_ci(s, n, "stt") && (n == 3 || is_space(s[3]))) {
+        size_t start = 3;
+        while (start < n && is_space(s[start]))
+            ++start;
+        if (start >= n) return Kind::SttBegin;
+        if (word_is(s + start, n - start, "end")) return Kind::SttEnd;
+        // Лишнее слово — подсказка: «stt endx» не должен молча остановить
+        // запись, о которой человек думал другое.
+        return Kind::Help;
+    }
+
+    // `say` и `say <текст>` — озвучка. Без текста произносится последний ответ
+    // модели (как Ctrl+P), с текстом — ровно то, что написали: так проверяется
+    // синтез без платного вопроса и без зависимости от того, что ответила
+    // модель.
+    if (starts_with_ci(s, n, "say") && (n == 3 || is_space(s[3]))) {
+        size_t start = 3;
+        while (start < n && is_space(s[start]))
+            ++start;
+        if (start >= n) return Kind::SayAnswer;
+        if (out_text != nullptr) *out_text = s + start;
+        if (out_len != nullptr) *out_len = n - start;
+        return Kind::SayText;
+    }
+
+    // `voice` — что настроено: модель и язык распознавания, модель и голос
+    // синтеза, включена ли автоозвучка. Ничего не делает и денег не стоит.
+    if (starts_with_ci(s, n, "voice") && (n == 5 || is_space(s[5]))) return Kind::VoiceStatus;
+
+    // `halluc <текст>` — чистка галлюцинаций распознавания. Проверяется без
+    // микрофона и без денег: нужную фразу не всегда скажешь в тишине (а именно
+    // в тишине Whisper и «вспоминает» субтитры к фильмам).
+    if (starts_with_ci(s, n, "halluc") && (n == 6 || is_space(s[6]))) {
+        size_t start = 6;
+        while (start < n && is_space(s[start]))
+            ++start;
+        if (out_text != nullptr) *out_text = s + start;
+        if (out_len != nullptr) *out_len = n - start;
+        return Kind::Halluc;
+    }
+
     // `put …` — приём файла по Serial. Как и у `ota`, аргументы разбирает
     // отдельная функция: их до трёх, и в `out_text` они не помещаются.
     if (starts_with_ci(s, n, "put") && (n == 3 || is_space(s[3]))) {
@@ -230,7 +279,8 @@ const char* help_text()
            "\"api <адрес>\" — подменить адрес API (проверка на своём сервере); "
            "\"tz <зона>\" — сменить таймзону, формат POSIX: \"tz YEKT-5\"; "
            "\"screen <имя>\" — открыть экран: chat, threads, notes, wifi, api, help, diag, about, settings, ota; "
-           "\"dev <шаг>\" — шаг параметра: bright+1, timeout-1, layout, warn+1, crit-1, shut+1, tz+1, save; "
+           "\"dev <шаг>\" — шаг параметра: bright+1, timeout-1, layout, warn+1, crit-1, shut+1, tz+1, tts, vol+1, "
+           "save; "
            "\"new\" — начать новый тред (то же, что Ctrl+N); "
            "\"save\" — сохранить последний ответ в архив (то же, что Ctrl+S); "
            "\"ota status\" — состояние обновления; \"ota check <файл>\" — вердикт образа без записи; "
@@ -239,6 +289,10 @@ const char* help_text()
            "\"put begin <файл> <байт> <sha256>\", \"put data <base64>\", \"put end\" — "
            "положить файл на карту по Serial; "
            "\"batt <процент>\" — подменить заряд на 10 с, \"batt auto\" — вернуть настоящее; "
+           "\"stt\" — начать запись голосом, \"stt end\" — остановить и распознать; "
+           "\"say\" — озвучить последний ответ, \"say <текст>\" — озвучить текст; "
+           "\"voice\" — что настроено для голоса; "
+           "\"key <клавиша>\" — синтетическое нажатие: key ctrl+e, key ctrl+p, key esc; "
            "\"help\" — эта подсказка";
 }
 
@@ -499,6 +553,127 @@ const char* batt_help_text()
 {
     return "Serial: \"batt <процент>\" — подменить заряд на 10 с (проверка порогов разряда), "
            "\"batt auto\" — вернуть настоящее измерение";
+}
+
+namespace {
+
+/// Имя спецклавиши словом: `esc`, `enter`, `up`, … Возвращает None, если
+/// слово незнакомо.
+keymap::Special special_by_name(const char* s, size_t n)
+{
+    struct Named {
+        const char* name;
+        keymap::Special special;
+    };
+    // Порядок не важен: имена не префиксы друг друга, и сравнивается слово
+    // целиком. `escape` и `esc` — разные записи одной клавиши.
+    static const Named kNames[] = {
+        {"esc", keymap::Special::Escape},
+        {"escape", keymap::Special::Escape},
+        {"tab", keymap::Special::Tab},
+        {"enter", keymap::Special::Enter},
+        {"return", keymap::Special::Enter},
+        {"backspace", keymap::Special::Backspace},
+        {"space", keymap::Special::Space},
+        {"delete", keymap::Special::Delete},
+        {"del", keymap::Special::Delete},
+        {"up", keymap::Special::Up},
+        {"down", keymap::Special::Down},
+        {"left", keymap::Special::Left},
+        {"right", keymap::Special::Right},
+    };
+    for (const Named& it : kNames) {
+        if (word_is(s, n, it.name)) return it.special;
+    }
+    return keymap::Special::None;
+}
+
+/// Один символ UTF-8? Печатная клавиша даёт ровно один символ: «f13» — это три
+/// нажатия, а не одно, и принимать его за клавишу значило бы нажать что-то не то.
+bool is_single_char(const char* s, size_t n)
+{
+    if (n == 0) return false;
+    const unsigned char c0 = static_cast<unsigned char>(s[0]);
+    if (c0 < 0x80) return n == 1;
+    size_t need = 0;
+    if ((c0 & 0xE0) == 0xC0)
+        need = 2;
+    else if ((c0 & 0xF0) == 0xE0)
+        need = 3;
+    else if ((c0 & 0xF8) == 0xF0)
+        need = 4;
+    else
+        return false;  // продолжение или недопустимый стартовый байт
+    if (n != need) return false;
+    for (size_t i = 1; i < n; ++i) {
+        if ((static_cast<unsigned char>(s[i]) & 0xC0) != 0x80) return false;
+    }
+    return true;
+}
+
+}  // namespace
+
+KeyArgs parse_key(const char* line, size_t len)
+{
+    KeyArgs args;
+    if (line == nullptr || len < 3) return args;
+    if (!starts_with_ci(line, len, "key")) return args;
+    if (!is_space(line[3])) return args;
+
+    size_t i = 3;
+    while (i < len && is_space(line[i]))
+        ++i;
+    if (i >= len) return args;  // «key» без клавиши — не команда
+
+    // Разбираем через `+`: модификаторы в любом порядке, последнее слово —
+    // сама клавиша. Последняя часть — сама клавиша, всё до неё — модификаторы.
+    size_t key_begin = i;
+    size_t key_len = 0;
+    {
+        size_t p = len;
+        while (p > i && line[p - 1] != '+')
+            --p;
+        key_begin = p;
+        key_len = len - p;
+        if (key_len == 0) return args;
+    }
+
+    // Модификаторы — только до ключа.
+    size_t pos = i;
+    while (pos < key_begin) {
+        size_t end = pos;
+        while (end < key_begin && line[end] != '+')
+            ++end;
+        const size_t n = end - pos;
+        if (word_is(line + pos, n, "ctrl"))
+            args.ctrl = true;
+        else if (word_is(line + pos, n, "alt"))
+            args.alt = true;
+        else if (word_is(line + pos, n, "shift"))
+            args.shift = true;
+        else
+            return args;  // неизвестный модификатор
+        pos = end + 1;
+    }
+
+    // Спецклавиша словом или символ как есть. Печатная клавиша — ровно один
+    // символ UTF-8: «f13» и «abcde» — не клавиши, а промах, и угадывать их
+    // нельзя — нажатие уйдёт не туда.
+    args.special = special_by_name(line + key_begin, key_len);
+    if (args.special == keymap::Special::None) {
+        if (!is_single_char(line + key_begin, key_len)) return args;
+        args.text = line + key_begin;
+        args.text_len = key_len;
+    }
+
+    args.valid = true;
+    return args;
+}
+
+const char* key_help_text()
+{
+    return "Serial: \"key <клавиша>\" — синтетическое нажатие: key ctrl+e (запись), "
+           "key ctrl+p (озвучка), key esc (отмена), key enter, key alt+up, key ctrl+tab";
 }
 
 }  // namespace serialcmd

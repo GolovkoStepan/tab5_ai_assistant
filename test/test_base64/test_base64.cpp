@@ -145,6 +145,89 @@ void test_null_input_is_rejected()
     TEST_ASSERT_FALSE(b64::decode(nullptr, 4, reinterpret_cast<uint8_t*>(out), sizeof(out), &len));
 }
 
+// --- Кодирование (v2.0.0, запись голоса в JSON) -----------------------------
+
+void test_encode_known_vectors()
+{
+    char out[32];
+    size_t n = 0;
+
+    TEST_ASSERT_TRUE(b64::encode(reinterpret_cast<const uint8_t*>(""), 0, out, sizeof(out), &n));
+    TEST_ASSERT_EQUAL_size_t(0, n);
+
+    TEST_ASSERT_TRUE(b64::encode(reinterpret_cast<const uint8_t*>("f"), 1, out, sizeof(out), &n));
+    TEST_ASSERT_EQUAL_size_t(4, n);
+    TEST_ASSERT_EQUAL_STRING_LEN("Zg==", out, n);
+
+    TEST_ASSERT_TRUE(b64::encode(reinterpret_cast<const uint8_t*>("fo"), 2, out, sizeof(out), &n));
+    TEST_ASSERT_EQUAL_STRING_LEN("Zm8=", out, n);
+
+    TEST_ASSERT_TRUE(b64::encode(reinterpret_cast<const uint8_t*>("foo"), 3, out, sizeof(out), &n));
+    TEST_ASSERT_EQUAL_STRING_LEN("Zm9v", out, n);
+
+    TEST_ASSERT_TRUE(b64::encode(reinterpret_cast<const uint8_t*>("foob"), 4, out, sizeof(out), &n));
+    TEST_ASSERT_EQUAL_STRING_LEN("Zm9vYg==", out, n);
+
+    TEST_ASSERT_TRUE(b64::encode(reinterpret_cast<const uint8_t*>("fooba"), 5, out, sizeof(out), &n));
+    TEST_ASSERT_EQUAL_STRING_LEN("Zm9vYmE=", out, n);
+
+    TEST_ASSERT_TRUE(b64::encode(reinterpret_cast<const uint8_t*>("foobar"), 6, out, sizeof(out), &n));
+    TEST_ASSERT_EQUAL_STRING_LEN("Zm9vYmFy", out, n);
+}
+
+void test_encode_small_buffer_is_rejected()
+{
+    char out[8];
+    size_t n = 0;
+    // Нужно 8 символов под "fooba", а буфер на 4: отказ, а не «почти всё».
+    TEST_ASSERT_FALSE(b64::encode(reinterpret_cast<const uint8_t*>("fooba"), 5, out, 4, &n));
+    TEST_ASSERT_EQUAL_size_t(0, n);
+}
+
+void test_encode_null_is_rejected()
+{
+    char out[8];
+    size_t n = 0;
+    TEST_ASSERT_FALSE(b64::encode(nullptr, 4, out, sizeof(out), &n));
+    TEST_ASSERT_FALSE(b64::encode(reinterpret_cast<const uint8_t*>("foo"), 3, nullptr, 0, &n));
+}
+
+void test_encode_round_trip()
+{
+    // 300 байт «музыки»: PCM микрофона — не текст, и важно, что произвольные
+    // байты переживают пару кодирование-декодирование без изменений.
+    uint8_t raw[300];
+    for (size_t i = 0; i < sizeof(raw); ++i)
+        raw[i] = static_cast<uint8_t>((i * 37 + 11) & 0xFF);
+
+    char encoded[512];
+    size_t enc_len = 0;
+    TEST_ASSERT_TRUE(b64::encode(raw, sizeof(raw), encoded, sizeof(encoded), &enc_len));
+    TEST_ASSERT_EQUAL_size_t(b64::encoded_len(sizeof(raw)), enc_len);
+    // Завершающего нуля нет — проверять строкой нельзя, только длиной.
+    TEST_ASSERT_TRUE(b64::valid(encoded, enc_len));
+
+    uint8_t decoded[300];
+    size_t dec_len = 0;
+    TEST_ASSERT_TRUE(b64::decode(encoded, enc_len, decoded, sizeof(decoded), &dec_len));
+    TEST_ASSERT_EQUAL_size_t(sizeof(raw), dec_len);
+    TEST_ASSERT_EQUAL_MEMORY(raw, decoded, sizeof(raw));
+}
+
+void test_encode_length_matches_formula()
+{
+    // Длина, которую вернула функция, обязана совпасть с encoded_len: по этой
+    // формуле выделяется буфер в hw/audio_in.
+    uint8_t raw[257];
+    memset(raw, 0x5A, sizeof(raw));
+    char encoded[400];
+    for (size_t n = 0; n <= sizeof(raw); ++n) {
+        size_t out_len = 0;
+        TEST_ASSERT_TRUE(b64::encode(raw, n, encoded, sizeof(encoded), &out_len));
+        TEST_ASSERT_EQUAL_size_t(b64::encoded_len(n), out_len);
+    }
+}
+
 int main(int, char**)
 {
     UNITY_BEGIN();
@@ -160,5 +243,10 @@ int main(int, char**)
     RUN_TEST(test_decoded_max_is_enough);
     RUN_TEST(test_encoded_len);
     RUN_TEST(test_null_input_is_rejected);
+    RUN_TEST(test_encode_known_vectors);
+    RUN_TEST(test_encode_small_buffer_is_rejected);
+    RUN_TEST(test_encode_null_is_rejected);
+    RUN_TEST(test_encode_round_trip);
+    RUN_TEST(test_encode_length_matches_formula);
     return UNITY_END();
 }

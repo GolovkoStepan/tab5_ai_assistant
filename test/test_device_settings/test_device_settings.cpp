@@ -227,6 +227,40 @@ void test_parse_step_all_params()
     TEST_ASSERT_EQUAL(static_cast<int>(P::Save), static_cast<int>(parse("save").param));
 }
 
+/// Голос на экране «Параметры»: включение автоозвучки и громкость — командами
+/// `dev tts` и `dev vol±N`, иначе их проверка требовала бы стрелок.
+void test_parse_step_voice()
+{
+    using P = devsettings::Param;
+    const auto parse = [](const char* s) { return devsettings::parse_step(s, strlen(s)); };
+
+    TEST_ASSERT_EQUAL(static_cast<int>(P::Tts), static_cast<int>(parse("tts").param));
+    TEST_ASSERT_EQUAL(static_cast<int>(P::TtsVolume), static_cast<int>(parse("vol+1").param));
+    TEST_ASSERT_EQUAL(static_cast<int>(P::TtsVolume), static_cast<int>(parse("volume-2").param));
+    // «tts» — выключатель: направление шага не нужно, а «tts+1» всё равно
+    // распознаётся как тот же выключатель.
+    TEST_ASSERT_EQUAL_INT(0, parse("tts").delta);
+    TEST_ASSERT_EQUAL_INT(-2, parse("volume-2").delta);
+    // Не команда: «voice» — это отдельная команда Serial, не шаг экрана.
+    TEST_ASSERT_EQUAL(static_cast<int>(P::None), static_cast<int>(parse("voice").param));
+}
+
+void test_volume_step_clamps_and_walks()
+{
+    // 10 % за шаг: от 70 вниз до 10 — шесть нажатий, вверх до 100 — три.
+    using devsettings::volume_step;
+    TEST_ASSERT_EQUAL_INT(80, volume_step(70, 1));
+    TEST_ASSERT_EQUAL_INT(60, volume_step(70, -1));
+    // Границы не перескакиваются: 95 + 10 = 100, 15 - 10 = 10.
+    TEST_ASSERT_EQUAL_INT(100, volume_step(95, 1));
+    TEST_ASSERT_EQUAL_INT(100, volume_step(100, 1));
+    TEST_ASSERT_EQUAL_INT(10, volume_step(15, -1));
+    TEST_ASSERT_EQUAL_INT(10, volume_step(10, -1));
+    // Многошаговый шаг упирается в границу, а не проскакивает её.
+    TEST_ASSERT_EQUAL_INT(100, volume_step(70, 5));
+    TEST_ASSERT_EQUAL_INT(10, volume_step(70, -8));
+}
+
 void test_parse_step_direction()
 {
     const auto parse = [](const char* s) { return devsettings::parse_step(s, strlen(s)); };
@@ -284,6 +318,8 @@ int main(int, char**)
     RUN_TEST(test_parse_step_all_params);
     RUN_TEST(test_parse_step_direction);
     RUN_TEST(test_parse_step_rejects_garbage);
+    RUN_TEST(test_parse_step_voice);
+    RUN_TEST(test_volume_step_clamps_and_walks);
 
     return UNITY_END();
 }

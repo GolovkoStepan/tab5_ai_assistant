@@ -22,6 +22,8 @@
 
 #include "app_config.h"
 #include "hw/api_client.h"
+#include "hw/audio_in.h"
+#include "hw/audio_out.h"
 #include "hw/chat_store.h"
 #include "hw/clock.h"
 #include "hw/doc_store.h"
@@ -31,6 +33,7 @@
 #include "hw/ota_verify.h"
 #include "hw/release_client.h"
 #include "hw/settings_store.h"
+#include "hw/speech_client.h"
 #include "hw/wifi.h"
 #include "ui/about_screen.h"
 #include "ui/api_settings_screen.h"
@@ -52,6 +55,7 @@
 #include "util/power_guard.h"
 #include "util/releases.h"
 #include "util/serial_cmd.h"
+#include "util/stt_hallucination.h"
 #include "util/tray_state.h"
 #include "version.h"
 
@@ -61,6 +65,9 @@ hw::WifiManager g_wifi;
 hw::ApiClient g_api;
 hw::ChatStore g_chat_store;
 hw::DocStore g_doc_store;
+hw::AudioIn g_mic;
+hw::AudioOut g_speaker;
+hw::SpeechClient g_speech;
 ui::WifiScreen g_wifi_screen;
 ui::ChatScreen g_chat_screen;
 ui::ApiSettingsScreen g_api_screen;
@@ -72,6 +79,14 @@ ui::AboutScreen g_about_screen;
 ui::OtaScreen g_ota_screen;
 hw::OtaVerify g_ota_verify;
 hw::OtaUpdater g_ota_updater;
+
+// Синтетическая клавиша из Serial (`key …`). Очередь из одного события:
+/// `poll_serial_command` кладёт событие, а цикл клавиатуры в следующем кадре
+/// забирает его и прогоняет по той же маршрутизации, что и настоящее нажатие.
+/// Так проверка клавиш идёт настоящей веткой `onKey`, а не её копией, но не
+/// трогает I2C и матрицу — плата остаётся без человека у клавиатуры.
+hw::KeyEvent g_synth_key;
+bool g_synth_key_pending = false;
 
 /// Приём файла на карту по Serial (`put`). Нужен приёмке OTA: карта внутри
 /// устройства, и положить на неё образ иначе нечем.
@@ -917,9 +932,10 @@ void apply_device_settings()
 
     // В журнал — счётом, а не глазами: приёмка «стрелка яркости сработала»
     // иначе требует человека у платы (Р-046).
-    logLine("Параметры: яркость %u, раскладка %s, таймаут %u мин, пояс %s, пороги %u/%u/%u", c.brightness,
-        c.layout_russian ? "ЙЦУКЕН" : "латиница", c.screen_timeout_min, c.timezone, c.battery_warn_percent,
-        c.battery_critical_percent, c.battery_shutdown_percent);
+    logLine("Параметры: яркость %u, раскладка %s, таймаут %u мин, пояс %s, пороги %u/%u/%u, озвучка %s %u%%",
+        c.brightness, c.layout_russian ? "ЙЦУКЕН" : "латиница", c.screen_timeout_min, c.timezone,
+        c.battery_warn_percent, c.battery_critical_percent, c.battery_shutdown_percent, c.tts_enabled ? "вкл" : "выкл",
+        static_cast<unsigned>(c.tts_volume_percent));
 }
 
 void mark_activity()
@@ -1052,6 +1068,11 @@ void update_power_guard(bool force = false)
 
     g_chat_screen.shutdown_save();
     g_notes_screen.flush_pending_save();
+    // Голосовые буферы (3.4 МБ PSRAM) освобождаем: выключение должно быть
+    // чистым, а `AudioOut` держит ещё и I2S-порт.
+    g_speech.release();
+    g_mic.release();
+    g_speaker.release();
 
     Serial.println("Питание: выключение через PMS150G");
     Serial.flush();
@@ -1959,7 +1980,7 @@ void setup()
     const bool notes_ok = g_doc_store.begin();
     logLine("Архив: %s", notes_ok ? "готов" : "недоступен (SD?)");
 
-    g_chat_screen.init(g_api, g_chat_store, g_settings, g_wifi, g_doc_store);
+    g_chat_screen.init(g_api, g_chat_store, g_settings, g_wifi, g_doc_store, g_mic, g_speaker, g_speech);
     g_api_screen.init(g_settings, g_wifi);
     g_device_screen.init(g_settings);
     g_threads_screen.init(g_chat_store);
@@ -2159,7 +2180,20 @@ void poll_serial_command()
                         break;
                     }
                     if (g_device_screen.apply_step(step.param, step.delta)) {
-                        Serial.println("Serial: шаг принят");
+                        // Значение — в журнал: «шаг принят» не отвечает на вопрос
+                        // «а на сколько?», и приёмка громкости на слух иначе
+                        // требует человека у платы.
+                        const settings::Config& d = g_device_screen.draft();
+                        switch (step.param) {
+                        case devsettings::Param::Tts:
+                            Serial.printf("Serial: автоозвучка %s\n", d.tts_enabled ? "включена" : "выключена");
+                            break;
+                        case devsettings::Param::TtsVolume:
+                            Serial.printf(
+                                "Serial: громкость озвучки %u %%\n", static_cast<unsigned>(d.tts_volume_percent));
+                            break;
+                        default: Serial.println("Serial: шаг принят"); break;
+                        }
                     } else {
                         Serial.println("Serial: шаг не изменил значение (граница или порядок порогов)");
                     }
@@ -2290,6 +2324,114 @@ void poll_serial_command()
                     // команды.
                     snprintf(g_ota_path, sizeof(g_ota_path), "%s", g_receiver.path());
                     Serial.printf("Serial: приём закончен — %s\n", err);
+                    break;
+                }
+                case serialcmd::Kind::SttBegin: {
+                    // Начать запись голосом: то же, что Ctrl+E. Экран должен
+                    // быть чатом — запись пишется в поле ввода именно его, а
+                    // второе нажатие на экране параметров не нашло бы, куда
+                    // положить распознанное.
+                    if (g_screen != Screen::Chat) switch_screen(Screen::Chat);
+                    if (!g_chat_screen.begin_voice()) {
+                        Serial.printf("Serial: запись не началась — %s\n", g_chat_screen.last_error());
+                    } else {
+                        Serial.println("Serial: пишу, \"stt end\" — остановить и распознать");
+                    }
+                    break;
+                }
+                case serialcmd::Kind::SttEnd: {
+                    if (!g_chat_screen.recording()) {
+                        Serial.println("Serial: запись не идёт");
+                        break;
+                    }
+                    g_chat_screen.end_voice();
+                    // Дальше запись либо ушла на распознавание, либо осталась
+                    // здесь (тишина, слишком короткая) — решает экран, и
+                    // выдавать «идёт распознавание» за факт нельзя: приёмка
+                    // скриптом поверила бы строке.
+                    if (g_chat_screen.transcribing()) {
+                        Serial.println("Serial: запись остановлена, идёт распознавание");
+                    } else {
+                        Serial.printf("Serial: запись не отправлена — %s\n", g_chat_screen.last_error());
+                    }
+                    break;
+                }
+                case serialcmd::Kind::SayAnswer: {
+                    if (g_screen != Screen::Chat) switch_screen(Screen::Chat);
+                    if (!g_chat_screen.speak_answer()) {
+                        Serial.printf("Serial: озвучка не началась — %s\n", g_chat_screen.last_error());
+                    } else {
+                        Serial.println("Serial: синтез ответа запущен");
+                    }
+                    break;
+                }
+                case serialcmd::Kind::SayText: {
+                    if (g_screen != Screen::Chat) switch_screen(Screen::Chat);
+                    if (!g_chat_screen.speak_text(text, text_len)) {
+                        Serial.printf("Serial: озвучка не началась — %s\n", g_chat_screen.last_error());
+                    } else {
+                        Serial.printf("Serial: синтез %u байт текста\n", static_cast<unsigned>(text_len));
+                    }
+                    break;
+                }
+                case serialcmd::Kind::Halluc: {
+                    // Чистка галлюцинаций на плате: печатаем вход и результат.
+                    // Нужна потому, что нужную фразу (титры на тишине) нельзя
+                    // гарантированно сказать в микрофон, а ветка чистки должна
+                    // быть проверена не только на хосте.
+                    static char buf[512];
+                    const size_t cap = sizeof(buf) - 1;
+                    const size_t n = text_len < cap ? text_len : cap;
+                    memcpy(buf, text, n);
+                    buf[n] = '\0';
+                    // Половина кириллицы на границе обрезки — не наш случай
+                    // (Serial шлёт целые строки), но отступить к началу
+                    // символа всё равно дешевле, чем печатать мусор.
+                    const size_t out_len = stthalluc::clean(buf, n);
+                    Serial.printf("Serial: было %u байт: %s\n", static_cast<unsigned>(n), buf);
+                    Serial.printf("Serial: стало %u байт", static_cast<unsigned>(out_len));
+                    if (out_len == 0) Serial.print(" (только пометка из субтитров)");
+                    Serial.println();
+                    break;
+                }
+                case serialcmd::Kind::VoiceStatus: {
+                    const settings::Config& c = g_settings.config();
+                    Serial.printf("Serial: голос — распознавание %s, язык %s; синтез %s, голос %s; автоозвучка %s\n",
+                        c.stt_model, c.stt_language[0] != '\0' ? c.stt_language : "(авто)", c.tts_model, c.tts_voice,
+                        c.tts_enabled ? "вкл" : "выкл");
+                    Serial.printf("Serial: ключ API %s, Wi-Fi %s, голосовая работа %s\n",
+                        g_settings.secrets().api_key[0] != '\0' ? "задан" : "не задан",
+                        g_wifi.connected() ? "есть" : "нет", g_chat_screen.voice_busy() ? "идёт" : "нет");
+                    break;
+                }
+                case serialcmd::Kind::Key: {
+                    // Синтетическое нажатие: собираем тот же KeyEvent, что отдал
+                    // бы драйвер, и кладём в очередь, которую читает основной
+                    // цикл клавиатуры. Зачем: Ctrl+E и Ctrl+P живут только в
+                    // обработчике клавиш, и без этого их приёмка требовала бы
+                    // человека у платы.
+                    const serialcmd::KeyArgs k = serialcmd::parse_key(line, len);
+                    if (!k.valid) {
+                        Serial.println(serialcmd::key_help_text());
+                        break;
+                    }
+                    hw::KeyEvent key;
+                    if (k.text != nullptr) {
+                        key.type = hw::KeyEvent::Type::Char;
+                        memcpy(key.utf8, k.text, k.text_len);
+                        key.utf8[k.text_len] = '\0';
+                    } else {
+                        key.type = hw::KeyEvent::Type::Special;
+                        key.special = k.special;
+                    }
+                    key.ctrl = k.ctrl;
+                    key.alt = k.alt;
+                    key.shift = k.shift;
+                    Serial.printf("Serial: нажатие %s%s%s%s\n", k.ctrl ? "Ctrl+" : "", k.alt ? "Alt+" : "",
+                        k.shift ? "Shift+" : "",
+                        k.text != nullptr ? key.utf8 : (k.special == keymap::Special::Escape ? "Esc" : "спец"));
+                    g_synth_key = key;
+                    g_synth_key_pending = true;
                     break;
                 }
                 case serialcmd::Kind::Battery: {
@@ -2524,7 +2666,16 @@ void loop()
     hw::KeyEvent ev;
     bool last_changed = false;
 
-    while (g_keyboard.poll(ev)) {
+    // Источник события — клавиатура или очередь синтетических нажатий из
+    // Serial (`key …`). Обе ветки идут в одну и ту же маршрутизацию ниже:
+    // синтетическая клавиша проверяет настоящий `onKey`, а не его копию.
+    while (true) {
+        if (g_synth_key_pending) {
+            g_synth_key_pending = false;
+            ev = g_synth_key;
+        } else if (!g_keyboard.poll(ev)) {
+            break;
+        }
         // Любая клавиша — активность человека: экран просыпается, таймаут
         // бездействия начинается заново. Ставится до разбора события, потому
         // что «проснуться» должно и от клавиши, которую экран не обработает.

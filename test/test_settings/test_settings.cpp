@@ -472,6 +472,150 @@ void test_json_escape_control_char()
     TEST_ASSERT_EQUAL_STRING("a\\u0001", buf);
 }
 
+// --- Голос (v2.0.0) ---------------------------------------------------------
+
+void test_voice_defaults_are_filled()
+{
+    settings::Config cfg;
+    settings::make_default_config(cfg);
+
+    TEST_ASSERT_EQUAL_STRING("openai/whisper-large-v3-turbo", cfg.stt_model);
+    TEST_ASSERT_EQUAL_STRING("ru", cfg.stt_language);
+    TEST_ASSERT_EQUAL_STRING("qwen/qwen-audio-3.1-tts-flash", cfg.tts_model);
+    // Голос у qwen включает модель целиком: короткое `veter_ru` сервер
+    // отвергает с «TTS speak operation failed» (проверено 12.12.2026).
+    TEST_ASSERT_EQUAL_STRING("qwen-audio-3.1-tts-flash-veter_ru", cfg.tts_voice);
+    TEST_ASSERT_FALSE(cfg.tts_enabled);
+}
+
+void test_voice_roundtrip()
+{
+    settings::Config cfg;
+    settings::make_default_config(cfg);
+    copy_str(cfg.stt_model, sizeof(cfg.stt_model), "qwen/qwen3-asr-1.7b");
+    copy_str(cfg.stt_language, sizeof(cfg.stt_language), "en");
+    copy_str(cfg.tts_model, sizeof(cfg.tts_model), "qwen/qwen3-tts-1.7b");
+    copy_str(cfg.tts_voice, sizeof(cfg.tts_voice), "serena");
+    cfg.tts_enabled = true;
+
+    char json[1024];
+    const size_t n = settings::write_config_json(cfg, json, sizeof(json));
+    TEST_ASSERT_GREATER_THAN(0, n);
+
+    settings::Config back;
+    settings::make_default_config(back);
+    char err[128];
+    TEST_ASSERT_TRUE(settings::parse_config_json(json, back, err, sizeof(err)));
+    TEST_ASSERT_EQUAL_STRING("qwen/qwen3-asr-1.7b", back.stt_model);
+    TEST_ASSERT_EQUAL_STRING("en", back.stt_language);
+    TEST_ASSERT_EQUAL_STRING("qwen/qwen3-tts-1.7b", back.tts_model);
+    TEST_ASSERT_EQUAL_STRING("serena", back.tts_voice);
+    TEST_ASSERT_TRUE(back.tts_enabled);
+}
+
+void test_voice_section_parses()
+{
+    const char* json = R"({"voice":{"stt_model":"custom-asr","stt_lang":"de",
+        "tts_model":"custom-tts","tts_voice":"voice-de","tts_volume":45,"tts_enabled":true}})";
+
+    settings::Config cfg;
+    settings::make_default_config(cfg);
+    char err[128];
+    TEST_ASSERT_TRUE(settings::parse_config_json(json, cfg, err, sizeof(err)));
+    TEST_ASSERT_EQUAL_STRING("custom-asr", cfg.stt_model);
+    TEST_ASSERT_EQUAL_STRING("de", cfg.stt_language);
+    TEST_ASSERT_EQUAL_STRING("custom-tts", cfg.tts_model);
+    TEST_ASSERT_EQUAL_STRING("voice-de", cfg.tts_voice);
+    TEST_ASSERT_EQUAL_INT(45, cfg.tts_volume_percent);
+    TEST_ASSERT_TRUE(cfg.tts_enabled);
+}
+
+/// Громкость вне 0..100 не принимается: плеер её всё равно обрежет, и
+/// молчащая озвучка выглядела бы дефектом динамика.
+void test_voice_volume_rejected_out_of_range()
+{
+    const char* json = R"({"voice":{"tts_volume":150}})";
+    settings::Config cfg;
+    settings::make_default_config(cfg);
+    char err[128];
+    TEST_ASSERT_TRUE(settings::parse_config_json(json, cfg, err, sizeof(err)));
+    TEST_ASSERT_EQUAL_INT(100, cfg.tts_volume_percent);
+}
+
+/// Запись конфига включает громкость, и разбор написанного даёт то же самое.
+void test_voice_volume_roundtrip()
+{
+    settings::Config cfg;
+    settings::make_default_config(cfg);
+    cfg.tts_volume_percent = 35;
+
+    char json[2048];
+    const size_t n = settings::write_config_json(cfg, json, sizeof(json));
+    TEST_ASSERT_GREATER_THAN(0, static_cast<int>(n));
+    TEST_ASSERT_NOT_NULL(strstr(json, "\"tts_volume\": 35"));
+
+    settings::Config back;
+    settings::make_default_config(back);
+    char err[128];
+    TEST_ASSERT_TRUE(settings::parse_config_json(json, back, err, sizeof(err)));
+    TEST_ASSERT_EQUAL_INT(35, back.tts_volume_percent);
+}
+
+void test_validate_requires_stt_model()
+{
+    settings::Config cfg;
+    settings::make_default_config(cfg);
+    cfg.stt_model[0] = '\0';
+    char err[128];
+    TEST_ASSERT_FALSE(settings::validate(cfg, err, sizeof(err)));
+    TEST_ASSERT_TRUE(strstr(err, "распознавания") != nullptr);
+}
+
+void test_validate_disabled_tts_needs_no_voice()
+{
+    settings::Config cfg;
+    settings::make_default_config(cfg);
+    cfg.tts_enabled = false;
+    cfg.tts_model[0] = '\0';
+    cfg.tts_voice[0] = '\0';
+    char err[128];
+    TEST_ASSERT_TRUE(settings::validate(cfg, err, sizeof(err)));
+}
+
+void test_validate_enabled_tts_needs_voice()
+{
+    settings::Config cfg;
+    settings::make_default_config(cfg);
+    cfg.tts_enabled = true;
+    cfg.tts_voice[0] = '\0';
+    char err[128];
+    TEST_ASSERT_FALSE(settings::validate(cfg, err, sizeof(err)));
+    TEST_ASSERT_TRUE(strstr(err, "голос") != nullptr);
+}
+
+void test_validate_rejects_bad_language_code()
+{
+    settings::Config cfg;
+    settings::make_default_config(cfg);
+    char err[128];
+
+    copy_str(cfg.stt_language, sizeof(cfg.stt_language), "русский");
+    TEST_ASSERT_FALSE(settings::validate(cfg, err, sizeof(err)));
+    TEST_ASSERT_TRUE(strstr(err, "языка") != nullptr);
+
+    copy_str(cfg.stt_language, sizeof(cfg.stt_language), "r");
+    TEST_ASSERT_FALSE(settings::validate(cfg, err, sizeof(err)));
+
+    copy_str(cfg.stt_language, sizeof(cfg.stt_language), "ru-RU");
+    TEST_ASSERT_FALSE(settings::validate(cfg, err, sizeof(err)));
+
+    copy_str(cfg.stt_language, sizeof(cfg.stt_language), "");
+    TEST_ASSERT_TRUE(settings::validate(cfg, err, sizeof(err)));
+
+    copy_str(cfg.stt_language, sizeof(cfg.stt_language), "de");
+    TEST_ASSERT_TRUE(settings::validate(cfg, err, sizeof(err)));
+}
+
 int main(int, char**)
 {
     UNITY_BEGIN();
@@ -513,6 +657,16 @@ int main(int, char**)
     RUN_TEST(test_json_escape_newline);
     RUN_TEST(test_json_escape_keeps_utf8);
     RUN_TEST(test_json_escape_control_char);
+
+    RUN_TEST(test_voice_defaults_are_filled);
+    RUN_TEST(test_voice_roundtrip);
+    RUN_TEST(test_voice_section_parses);
+    RUN_TEST(test_voice_volume_rejected_out_of_range);
+    RUN_TEST(test_voice_volume_roundtrip);
+    RUN_TEST(test_validate_requires_stt_model);
+    RUN_TEST(test_validate_disabled_tts_needs_no_voice);
+    RUN_TEST(test_validate_enabled_tts_needs_voice);
+    RUN_TEST(test_validate_rejects_bad_language_code);
 
     return UNITY_END();
 }

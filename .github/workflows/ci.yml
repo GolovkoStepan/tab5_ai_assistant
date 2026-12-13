@@ -48,6 +48,12 @@ jobs:
       - name: Установить cppcheck
         run: sudo apt-get update && sudo apt-get install -y cppcheck
 
+      # M5GFX рисует отсутствующий в шрифте символ рамкой, и на плате это
+      # выглядит квадратом — так в строку статуса попал знак рубля (Р-073).
+      # Таблица берётся из репозитория, поэтому M5GFX здесь не нужен.
+      - name: Глифы шрифта
+        run: python3 scripts/check_font_glyphs.py
+
       - name: cppcheck
         run: |
           cppcheck --enable=warning,performance,portability \

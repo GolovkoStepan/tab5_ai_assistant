@@ -212,6 +212,14 @@ bool battery_step(settings::Config& cfg, Battery which, int delta)
     return changed;
 }
 
+uint8_t volume_step(uint8_t current, int delta)
+{
+    int next = static_cast<int>(current) + delta * static_cast<int>(kVolumeStep);
+    if (next < kVolumeMin) next = kVolumeMin;
+    if (next > kVolumeMax) next = kVolumeMax;
+    return static_cast<uint8_t>(next);
+}
+
 Step parse_step(const char* text, size_t len)
 {
     Step step;
@@ -250,14 +258,24 @@ Step parse_step(const char* text, size_t len)
         step.param = Param::Timeout;
     } else if (word_is("layout") || word_is("lay")) {
         // У раскладки нет направления: значений два, и любой шаг меняет сторону.
+        // Поэтому delta не возвращается — шаг снаружи не нужен вовсе.
         step.param = Param::Layout;
         step.delta = 0;
+        return step;
     } else if (word_is("warn") || word_is("w")) {
         step.param = Param::Warn;
     } else if (word_is("crit") || word_is("c")) {
         step.param = Param::Critical;
     } else if (word_is("shut") || word_is("s")) {
         step.param = Param::Shutdown;
+    } else if (word_is("tts")) {
+        // Выключатель: значений два, направление шага не важно — по той же
+        // причине, что у раскладки.
+        step.param = Param::Tts;
+        step.delta = 0;
+        return step;
+    } else if (word_is("vol") || word_is("volume")) {
+        step.param = Param::TtsVolume;
     } else if (word_is("tz") || word_is("zone")) {
         step.param = Param::Timezone;
     } else if (word_is("save")) {

@@ -794,6 +794,200 @@ void test_help_mentions_batt()
     TEST_ASSERT_NOT_NULL(strstr(serialcmd::batt_help_text(), "batt auto"));
 }
 
+/// `stt` и `stt end` — запись голосом без клавиатуры (v2.0.0).
+void test_stt_commands()
+{
+    const char* text = nullptr;
+    size_t len = 0;
+
+    TEST_ASSERT_EQUAL_INT(
+        static_cast<int>(serialcmd::Kind::SttBegin), static_cast<int>(serialcmd::parse("stt", 3, &text, &len)));
+    TEST_ASSERT_EQUAL_INT(
+        static_cast<int>(serialcmd::Kind::SttEnd), static_cast<int>(serialcmd::parse("stt end", 7, &text, &len)));
+    // Регистр не важен, как у остальных команд.
+    TEST_ASSERT_EQUAL_INT(
+        static_cast<int>(serialcmd::Kind::SttEnd), static_cast<int>(serialcmd::parse("STT END", 7, &text, &len)));
+
+    // Лишнее слово — подсказка, а не молчаливая остановка чужой записи.
+    TEST_ASSERT_EQUAL_INT(
+        static_cast<int>(serialcmd::Kind::Help), static_cast<int>(serialcmd::parse("stt endx", 8, &text, &len)));
+    TEST_ASSERT_EQUAL_INT(
+        static_cast<int>(serialcmd::Kind::Help), static_cast<int>(serialcmd::parse("stt что", 7, &text, &len)));
+}
+
+/// Слово, начинающееся с «stt», остаётся вопросом модели.
+void test_stt_prefix_word_is_a_question()
+{
+    const char* text = nullptr;
+    size_t len = 0;
+    const auto kind = serialcmd::parse("ask sttudio рядом", 16, &text, &len);
+    TEST_ASSERT_EQUAL_INT(static_cast<int>(serialcmd::Kind::Ask), static_cast<int>(kind));
+    TEST_ASSERT_EQUAL_STRING_LEN("sttudio рядом", text, len);
+}
+
+/// `say` без текста — озвучить последний ответ, с текстом — ровно его.
+void test_say_commands()
+{
+    const char* text = nullptr;
+    size_t len = 0;
+
+    TEST_ASSERT_EQUAL_INT(
+        static_cast<int>(serialcmd::Kind::SayAnswer), static_cast<int>(serialcmd::parse("say", 3, &text, &len)));
+    TEST_ASSERT_EQUAL_INT(
+        static_cast<int>(serialcmd::Kind::SayAnswer), static_cast<int>(serialcmd::parse("say   ", 6, &text, &len)));
+
+    TEST_ASSERT_EQUAL_INT(static_cast<int>(serialcmd::Kind::SayText),
+        static_cast<int>(serialcmd::parse("say Проверка синтеза", 19, &text, &len)));
+    TEST_ASSERT_EQUAL_STRING_LEN("Проверка синтеза", text, len);
+}
+
+/// Слово, начинающееся с «say», остаётся вопросом модели.
+void test_say_prefix_word_is_a_question()
+{
+    const char* text = nullptr;
+    size_t len = 0;
+    const auto kind = serialcmd::parse("ask sayonara", 12, &text, &len);
+    TEST_ASSERT_EQUAL_INT(static_cast<int>(serialcmd::Kind::Ask), static_cast<int>(kind));
+    TEST_ASSERT_EQUAL_STRING_LEN("sayonara", text, len);
+}
+
+/// `voice` — состояние голоса, ничего не меняет.
+void test_voice_status()
+{
+    const char* text = nullptr;
+    size_t len = 0;
+    TEST_ASSERT_EQUAL_INT(
+        static_cast<int>(serialcmd::Kind::VoiceStatus), static_cast<int>(serialcmd::parse("voice", 5, &text, &len)));
+    // «voiceover» — не команда.
+    TEST_ASSERT_EQUAL_INT(
+        static_cast<int>(serialcmd::Kind::Unknown), static_cast<int>(serialcmd::parse("voiceover", 9, &text, &len)));
+}
+
+/// `halluc <текст>` — чистка галлюцинаций: текст уходит в out_text.
+void test_halluc_takes_text()
+{
+    const char* text = nullptr;
+    size_t len = 0;
+    const auto kind = serialcmd::parse("halluc Продолжение следует", 28, &text, &len);
+    TEST_ASSERT_EQUAL_INT(static_cast<int>(serialcmd::Kind::Halluc), static_cast<int>(kind));
+    TEST_ASSERT_EQUAL_STRING_LEN("Продолжение следует", text, len);
+    // «hallucination» — не команда.
+    TEST_ASSERT_EQUAL_INT(static_cast<int>(serialcmd::Kind::Unknown),
+        static_cast<int>(serialcmd::parse("hallucination", 13, &text, &len)));
+}
+
+/// Подсказка называет голосовые команды.
+void test_help_mentions_voice()
+{
+    const char* h = serialcmd::help_text();
+    TEST_ASSERT_NOT_NULL(strstr(h, "stt"));
+    TEST_ASSERT_NOT_NULL(strstr(h, "say"));
+    TEST_ASSERT_NOT_NULL(strstr(h, "voice"));
+    // Шаги экрана «Параметры» для озвучки: иначе о них не узнать с устройства.
+    TEST_ASSERT_NOT_NULL(strstr(h, "tts"));
+    TEST_ASSERT_NOT_NULL(strstr(h, "vol+1"));
+}
+
+/// `key ctrl+e` — синтетическое нажатие: символ «e» с Ctrl.
+void test_key_ctrl_char()
+{
+    const char* text = nullptr;
+    size_t len = 0;
+    TEST_ASSERT_EQUAL_INT(
+        static_cast<int>(serialcmd::Kind::Key), static_cast<int>(serialcmd::parse("key ctrl+e", 10, &text, &len)));
+
+    const serialcmd::KeyArgs k = serialcmd::parse_key("key ctrl+e", 10);
+    TEST_ASSERT_TRUE(k.valid);
+    TEST_ASSERT_NOT_NULL(k.text);
+    TEST_ASSERT_EQUAL_size_t(1, k.text_len);
+    TEST_ASSERT_EQUAL_CHAR('e', k.text[0]);
+    TEST_ASSERT_TRUE(k.ctrl);
+    TEST_ASSERT_FALSE(k.alt);
+    TEST_ASSERT_FALSE(k.shift);
+    TEST_ASSERT_EQUAL_INT(static_cast<int>(keymap::Special::None), static_cast<int>(k.special));
+}
+
+/// Спецклавиша словом: `key esc` — Escape без модификаторов.
+void test_key_special()
+{
+    const serialcmd::KeyArgs esc = serialcmd::parse_key("key esc", 7);
+    TEST_ASSERT_TRUE(esc.valid);
+    TEST_ASSERT_NULL(esc.text);
+    TEST_ASSERT_EQUAL_INT(static_cast<int>(keymap::Special::Escape), static_cast<int>(esc.special));
+
+    const serialcmd::KeyArgs enter = serialcmd::parse_key("key enter", 9);
+    TEST_ASSERT_TRUE(enter.valid);
+    TEST_ASSERT_EQUAL_INT(static_cast<int>(keymap::Special::Enter), static_cast<int>(enter.special));
+
+    // Длинная запись — та же клавиша.
+    const serialcmd::KeyArgs escape = serialcmd::parse_key("key escape", 10);
+    TEST_ASSERT_TRUE(escape.valid);
+    TEST_ASSERT_EQUAL_INT(static_cast<int>(keymap::Special::Escape), static_cast<int>(escape.special));
+}
+
+/// Модификаторы в любом порядке, спецклавиша стрелкой.
+void test_key_modifiers_any_order()
+{
+    const serialcmd::KeyArgs up = serialcmd::parse_key("key alt+up", 10);
+    TEST_ASSERT_TRUE(up.valid);
+    TEST_ASSERT_TRUE(up.alt);
+    TEST_ASSERT_FALSE(up.ctrl);
+    TEST_ASSERT_EQUAL_INT(static_cast<int>(keymap::Special::Up), static_cast<int>(up.special));
+
+    const serialcmd::KeyArgs tab = serialcmd::parse_key("key alt+ctrl+tab", 16);
+    TEST_ASSERT_TRUE(tab.valid);
+    TEST_ASSERT_TRUE(tab.alt);
+    TEST_ASSERT_TRUE(tab.ctrl);
+    TEST_ASSERT_EQUAL_INT(static_cast<int>(keymap::Special::Tab), static_cast<int>(tab.special));
+}
+
+/// Регистр слова команды и модификатора не важен, а сам символ сохраняется как
+/// набран: `KEY CTRL+E` — Ctrl с символом «E» (человек сам решил, какой регистр
+/// ему нужен, и подменять его молча нельзя).
+void test_key_case_insensitive()
+{
+    const serialcmd::KeyArgs k = serialcmd::parse_key("KEY CTRL+E", 10);
+    TEST_ASSERT_TRUE(k.valid);
+    TEST_ASSERT_TRUE(k.ctrl);
+    TEST_ASSERT_NOT_NULL(k.text);
+    TEST_ASSERT_EQUAL_CHAR('E', k.text[0]);
+}
+
+/// Кириллица как есть: `key ctrl+у` — Ctrl+E в ЙЦУКЕН, два байта в utf8.
+void test_key_cyrillic()
+{
+    const char line[] = "key ctrl+у";
+    const serialcmd::KeyArgs k = serialcmd::parse_key(line, sizeof(line) - 1);
+    TEST_ASSERT_TRUE(k.valid);
+    TEST_ASSERT_TRUE(k.ctrl);
+    TEST_ASSERT_NOT_NULL(k.text);
+    TEST_ASSERT_EQUAL_size_t(2, k.text_len);
+    TEST_ASSERT_EQUAL_HEX8(0xD1, static_cast<unsigned char>(k.text[0]));
+}
+
+/// Не команда: без клавиши, с пустым словом, с незнакомым модификатором или
+/// спецклавишей. «key» — не то, где стоит угадывать.
+void test_key_rejects_garbage()
+{
+    TEST_ASSERT_FALSE(serialcmd::parse_key("key", 3).valid);
+    TEST_ASSERT_FALSE(serialcmd::parse_key("key ", 4).valid);
+    TEST_ASSERT_FALSE(serialcmd::parse_key("key ctrl+", 9).valid);
+    TEST_ASSERT_FALSE(serialcmd::parse_key("key meta+e", 10).valid);
+    TEST_ASSERT_FALSE(serialcmd::parse_key("key f13", 7).valid);
+    // Слишком длинный «символ» в utf8[5] не влезет.
+    TEST_ASSERT_FALSE(serialcmd::parse_key("key abcde", 9).valid);
+}
+
+/// «keyboard» — не команда key, а обычное слово: оно уйдёт в Unknown, а не
+/// нажмёт клавишу.
+void test_key_prefix_word_is_not_key()
+{
+    const char* text = nullptr;
+    size_t len = 0;
+    TEST_ASSERT_EQUAL_INT(
+        static_cast<int>(serialcmd::Kind::Unknown), static_cast<int>(serialcmd::parse("keyboard", 8, &text, &len)));
+}
+
 int main(int, char**)
 {
     UNITY_BEGIN();
@@ -862,5 +1056,19 @@ int main(int, char**)
     RUN_TEST(test_batt_rejects_bad_input);
     RUN_TEST(test_batt_prefix_word_is_a_question);
     RUN_TEST(test_help_mentions_batt);
+    RUN_TEST(test_stt_commands);
+    RUN_TEST(test_stt_prefix_word_is_a_question);
+    RUN_TEST(test_say_commands);
+    RUN_TEST(test_say_prefix_word_is_a_question);
+    RUN_TEST(test_voice_status);
+    RUN_TEST(test_halluc_takes_text);
+    RUN_TEST(test_help_mentions_voice);
+    RUN_TEST(test_key_ctrl_char);
+    RUN_TEST(test_key_special);
+    RUN_TEST(test_key_modifiers_any_order);
+    RUN_TEST(test_key_case_insensitive);
+    RUN_TEST(test_key_cyrillic);
+    RUN_TEST(test_key_rejects_garbage);
+    RUN_TEST(test_key_prefix_word_is_not_key);
     return UNITY_END();
 }

@@ -37,6 +37,11 @@ def main() -> int:
         default=3.0,
         help="через сколько секунд после первой команды отправить --then",
     )
+    parser.add_argument(
+        "--no-wifi-wait",
+        action="store_true",
+        help="не ждать подключения Wi-Fi перед командой (для команд вроде 'key', 'stt end')",
+    )
     args = parser.parse_args()
 
     s = serial.Serial(args.port, 115200, timeout=1)
@@ -67,18 +72,27 @@ def main() -> int:
         # Строка «Статус:» для этого не годится дважды: она печатается в
         # setup() ДО подключения (сеть поднимается в фоне, ~9 с) и всего один
         # раз, так что «Wi-Fi OK» в ней обычно означает «нет».
-        if wait_for_wifi:
-            deadline = time.time() + 60.0
-            ready = b""
-            while time.time() < deadline:
-                chunk = s.read(4096)
-                if chunk:
-                    ready += chunk
-                    if "[wifi] подключено".encode("utf-8") in ready:
-                        break
+        #
+        # Оговорка, найденная приёмкой 12.12.2026: строка подключения бывает
+        # ТОЛЬКО при загрузке. Если плата уже работает (обычный случай для
+        # второй и следующих команд прогона), ждать её — значит висеть до
+        # таймаута, и короткая команда (`key ctrl+e`, `stt end`) успевает
+        # истечь, пока скрипт молчит. Поэтому сперва слушаем полсекунды: тишина
+        # означает «плата уже загружена, ждать нечего».
+        if wait_for_wifi and not args.no_wifi_wait:
+            probe = s.read(4096)
+            if probe:
+                deadline = time.time() + 60.0
+                ready = probe
+                while time.time() < deadline:
+                    chunk = s.read(4096)
+                    if chunk:
+                        ready += chunk
+                        if "[wifi] подключено".encode("utf-8") in ready:
+                            break
             # Небольшая пауза после подключения: адрес и NTP приходят следом, а
             # вопросу нужен рабочий сокет, а не только факт соединения.
-            time.sleep(1.0)
+            time.sleep(0.5)
         s.write((command + "\n").encode("utf-8"))
         s.flush()
 

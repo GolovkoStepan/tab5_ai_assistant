@@ -240,7 +240,7 @@ bool parse_bool(const char* p, bool* out, const char** end)
 /// Плоские ключи (`"api_base_url"`, `"brightness"`) тоже принимаются: так проще
 /// править файл руками, а старый конфиг не ломает новую прошивку.
 /// Разбор одного места, разные имена — цена пары строк в таблице.
-enum class Section { None, Api, Search, Ui, Power, Time };
+enum class Section { None, Api, Search, Ui, Power, Time, Voice };
 
 Section section_by_name(const char* name)
 {
@@ -249,6 +249,7 @@ Section section_by_name(const char* name)
     if (strcmp(name, "ui") == 0) return Section::Ui;
     if (strcmp(name, "power") == 0) return Section::Power;
     if (strcmp(name, "time") == 0) return Section::Time;
+    if (strcmp(name, "voice") == 0) return Section::Voice;
     return Section::None;
 }
 
@@ -275,6 +276,12 @@ const char* map_section_key(Section s, const char* key)
         {Section::Power, "critical", "battery_critical_percent"},
         {Section::Power, "shutdown", "battery_shutdown_percent"},
         {Section::Time, "tz", "timezone"},
+        {Section::Voice, "stt_model", "stt_model"},
+        {Section::Voice, "stt_lang", "stt_language"},
+        {Section::Voice, "tts_model", "tts_model"},
+        {Section::Voice, "tts_voice", "tts_voice"},
+        {Section::Voice, "tts_volume", "tts_volume"},
+        {Section::Voice, "tts_enabled", "tts_enabled"},
     };
 
     for (const auto& m : kMap) {
@@ -298,6 +305,19 @@ bool apply_pair(const char* key, const char* p, Config& out, const char** end)
         after = parse_string(p, out.api_model, sizeof(out.api_model));
     } else if (strcmp(key, "timezone") == 0) {
         after = parse_string(p, out.timezone, sizeof(out.timezone));
+    } else if (strcmp(key, "stt_model") == 0) {
+        after = parse_string(p, out.stt_model, sizeof(out.stt_model));
+    } else if (strcmp(key, "stt_language") == 0) {
+        after = parse_string(p, out.stt_language, sizeof(out.stt_language));
+    } else if (strcmp(key, "tts_model") == 0) {
+        after = parse_string(p, out.tts_model, sizeof(out.tts_model));
+    } else if (strcmp(key, "tts_voice") == 0) {
+        after = parse_string(p, out.tts_voice, sizeof(out.tts_voice));
+    } else if (strcmp(key, "tts_volume") == 0) {
+        after = parse_number(p, &num);
+        if (after && num >= 0 && num <= 100) out.tts_volume_percent = static_cast<uint8_t>(num + 0.5);
+    } else if (strcmp(key, "tts_enabled") == 0) {
+        if (parse_bool(p, &flag, &after)) out.tts_enabled = flag;
     } else if (strcmp(key, "temperature") == 0) {
         after = parse_number(p, &num);
         if (after) {
@@ -411,6 +431,12 @@ void make_default_config(Config& out)
     copy_str(out.api_base_url, sizeof(out.api_base_url), defaults::kApiBaseUrl, strlen(defaults::kApiBaseUrl));
     copy_str(out.api_model, sizeof(out.api_model), defaults::kApiModel, strlen(defaults::kApiModel));
     copy_str(out.timezone, sizeof(out.timezone), defaults::kTimezone, strlen(defaults::kTimezone));
+    copy_str(out.stt_model, sizeof(out.stt_model), defaults::kSttModel, strlen(defaults::kSttModel));
+    copy_str(out.stt_language, sizeof(out.stt_language), defaults::kSttLanguage, strlen(defaults::kSttLanguage));
+    copy_str(out.tts_model, sizeof(out.tts_model), defaults::kTtsModel, strlen(defaults::kTtsModel));
+    copy_str(out.tts_voice, sizeof(out.tts_voice), defaults::kTtsVoice, strlen(defaults::kTtsVoice));
+    out.tts_volume_percent = 100;
+    out.tts_enabled = false;
     out.temperature_tenths = 3;
     out.reasoning_effort = 1;
     out.search_enabled = true;
@@ -471,6 +497,29 @@ bool validate(const Config& cfg, char* err, size_t err_len)
     const bool warn_ok = cfg.battery_warn_percent > cfg.battery_critical_percent &&
                          cfg.battery_critical_percent > cfg.battery_shutdown_percent;
     if (!warn_ok) return fail("пороги разряда должны убывать: warn > critical > shutdown");
+
+    // Голос (v2.0.0). Модель распознавания нужна всегда: без неё запись
+    // некуда отправить, и отказ должен быть виден при сохранении, а не при
+    // первой записи с платой в руках. Модель и голос синтеза проверяются,
+    // только когда синтез включён: выключенный голос с пустым полем — это
+    // нормальное «не настроено», а не ошибка.
+    if (cfg.stt_model[0] == '\0') return fail("не задана модель распознавания речи");
+    // Код языка — ISO 639-1: две-три латинские буквы, пусто — автоопределение.
+    // Свободная строка здесь вредна: сервер молча вернёт пустой текст, и
+    // «ничего не расслышал» будет выглядеть как дефект микрофона.
+    const size_t lang_len = strlen(cfg.stt_language);
+    if (lang_len != 0) {
+        if (lang_len < 2 || lang_len > 3) return fail("код языка распознавания — 2–3 латинские буквы");
+        for (size_t i = 0; i < lang_len; ++i) {
+            const char c = cfg.stt_language[i];
+            if (c < 'a' || c > 'z') return fail("код языка распознавания — 2–3 латинские буквы");
+        }
+    }
+    if (cfg.tts_enabled) {
+        if (cfg.tts_model[0] == '\0') return fail("не задана модель синтеза речи");
+        if (cfg.tts_voice[0] == '\0') return fail("не задан голос синтеза речи");
+    }
+    if (cfg.tts_volume_percent > 100) return fail("громкость озвучки вне диапазона 0..100");
     return true;
 }
 
@@ -596,9 +645,17 @@ size_t write_config_json(const Config& cfg, char* out, size_t out_len)
     char url[kMaxUrl * 6];
     char model[kMaxModel * 6];
     char tz[kMaxTimezone * 6];
+    char stt_model[kMaxVoiceName * 6];
+    char stt_lang[8 * 6];
+    char tts_model[kMaxVoiceName * 6];
+    char tts_voice[kMaxVoiceName * 6];
     json_escape(cfg.api_base_url, url, sizeof(url));
     json_escape(cfg.api_model, model, sizeof(model));
     json_escape(cfg.timezone, tz, sizeof(tz));
+    json_escape(cfg.stt_model, stt_model, sizeof(stt_model));
+    json_escape(cfg.stt_language, stt_lang, sizeof(stt_lang));
+    json_escape(cfg.tts_model, tts_model, sizeof(tts_model));
+    json_escape(cfg.tts_voice, tts_voice, sizeof(tts_voice));
 
     // Формат совпадает с ARCHITECTURE.md, 5.3: вложенные секции, чтобы файл
     // читался человеком и правился руками. Ключ API здесь отсутствует по
@@ -614,13 +671,17 @@ size_t write_config_json(const Config& cfg, char* out, size_t out_len)
         "  \"search\": {\"enabled\": %s, \"max_results\": %u, \"engine\": \"native\"},\n"
         "  \"ui\": {\"brightness\": %u, \"layout\": \"%s\", \"timeout_min\": %u},\n"
         "  \"power\": {\"warn\": %u, \"critical\": %u, \"shutdown\": %u},\n"
-        "  \"time\": {\"tz\": \"%s\"}\n"
+        "  \"time\": {\"tz\": \"%s\"},\n"
+        "  \"voice\": {\"stt_model\": \"%s\", \"stt_lang\": \"%s\", \"tts_model\": \"%s\", \"tts_voice\": \"%s\", "
+        "\"tts_volume\": %u, \"tts_enabled\": %s}\n"
         "}\n",
         url, model, cfg.temperature_tenths / 10.0, static_cast<unsigned>(cfg.reasoning_effort),
         cfg.search_enabled ? "true" : "false", static_cast<unsigned>(cfg.search_max_results),
         static_cast<unsigned>(cfg.brightness), cfg.layout_russian ? "ru" : "en",
         static_cast<unsigned>(cfg.screen_timeout_min), static_cast<unsigned>(cfg.battery_warn_percent),
-        static_cast<unsigned>(cfg.battery_critical_percent), static_cast<unsigned>(cfg.battery_shutdown_percent), tz);
+        static_cast<unsigned>(cfg.battery_critical_percent), static_cast<unsigned>(cfg.battery_shutdown_percent), tz,
+        stt_model, stt_lang, tts_model, tts_voice, static_cast<unsigned>(cfg.tts_volume_percent),
+        cfg.tts_enabled ? "true" : "false");
 
     if (n < 0 || static_cast<size_t>(n) >= out_len) return kNoBytes;
     return static_cast<size_t>(n);

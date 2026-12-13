@@ -38,6 +38,12 @@ constexpr uint8_t kBrightnessStep = 16;
 constexpr uint8_t kMinTimeout = 0;
 constexpr uint8_t kMaxTimeout = 60;
 
+/// Границы и шаг громкости озвучки, проценты. 10 % за шаг — от «шёпотом» до
+/// «на всю комнату» за десять нажатий, и при этом не сорок ступеней.
+constexpr uint8_t kVolumeMin = 10;
+constexpr uint8_t kVolumeMax = 100;
+constexpr uint8_t kVolumeStep = 10;
+
 /// Границы порогов разряда, проценты.
 constexpr uint8_t kMinBattery = 1;
 constexpr uint8_t kMaxBattery = 60;
@@ -85,6 +91,9 @@ uint8_t brightness_step(uint8_t current, int delta);
 /// есть.
 uint8_t timeout_step(uint8_t current, int delta);
 
+/// Изменить громкость озвучки на delta шагов с ограничением границ.
+uint8_t volume_step(uint8_t current, int delta);
+
 /// Изменить порог разряда на delta процентов, не ломая порядок.
 ///
 /// Порядок `warn > critical > shutdown` обязателен: при обратном уровне
@@ -115,6 +124,10 @@ enum class Param : uint8_t {
     Critical,
     Shutdown,
     Timezone,
+    /// `dev tts` — включить или выключить автоозвучку ответа.
+    Tts,
+    /// `dev vol+1` — громкость озвучки на шаг.
+    TtsVolume,
     /// `dev save` — сохранить черновик (то же, что Ctrl+S на экране).
     Save,
 };

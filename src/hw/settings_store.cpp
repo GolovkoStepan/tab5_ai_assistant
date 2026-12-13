@@ -297,6 +297,15 @@ bool SettingsStore::set_api_settings(const settings::Config& cfg, char* err, siz
     next.battery_warn_percent = _config.battery_warn_percent;
     next.battery_critical_percent = _config.battery_critical_percent;
     next.battery_shutdown_percent = _config.battery_shutdown_percent;
+    // Голос — тоже не поля этого экрана (v2.0.0). Черновик экрана API их не
+    // редактирует, но если он собран из копии конфига, взятой раньше правки
+    // голоса, сохранение адреса вернуло бы старую модель распознавания.
+    snprintf(next.stt_model, sizeof(next.stt_model), "%s", _config.stt_model);
+    snprintf(next.stt_language, sizeof(next.stt_language), "%s", _config.stt_language);
+    snprintf(next.tts_model, sizeof(next.tts_model), "%s", _config.tts_model);
+    snprintf(next.tts_voice, sizeof(next.tts_voice), "%s", _config.tts_voice);
+    next.tts_volume_percent = _config.tts_volume_percent;
+    next.tts_enabled = _config.tts_enabled;
 
     // Сначала в память — иначе при отказе записи экран показывал бы сохранённое,
     // а на карте осталось бы старое.
@@ -326,6 +335,19 @@ bool SettingsStore::set_device_settings(const settings::Config& cfg, char* err, 
     next.reasoning_effort = _config.reasoning_effort;
     next.search_enabled = _config.search_enabled;
     next.search_max_results = _config.search_max_results;
+    // Голос: этот экран правит только автоозвучку и её громкость — они и
+    // берутся из черновика (cfg). Модели, язык и голос он не меняет, поэтому
+    // копируются из СВОИХ настроек, иначе Ctrl+S вернул бы их к тем, что были
+    // при входе на экран.
+    //
+    // Раньше здесь копировались и tts_enabled/tts_volume_percent — и Ctrl+S
+    // молча стирал только что включённую озвучку: экран правил одно, а файл
+    // сохранял другое (найдено приёмкой 12.12.2026, до этого тестами не
+    // ловилось — тесты проверяли разбор и запись, а не это зеркало).
+    snprintf(next.stt_model, sizeof(next.stt_model), "%s", _config.stt_model);
+    snprintf(next.stt_language, sizeof(next.stt_language), "%s", _config.stt_language);
+    snprintf(next.tts_model, sizeof(next.tts_model), "%s", _config.tts_model);
+    snprintf(next.tts_voice, sizeof(next.tts_voice), "%s", _config.tts_voice);
 
     // Сначала в память — иначе при отказе записи экран показывал бы сохранённое,
     // а на карте осталось бы старое.

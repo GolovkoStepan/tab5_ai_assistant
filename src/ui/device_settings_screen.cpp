@@ -23,11 +23,11 @@ namespace {
 constexpr int kMargin = 14;
 constexpr int kTitleY = 12;
 constexpr int kRowsY = 62;
-constexpr int kRowH = 58;
-constexpr int kLabelY = 5;
-constexpr int kValueY = 26;
-/// Полоса под сообщение: ниже последней строки формы (62 + 7·58 = 468).
-constexpr int kErrorY = 490;
+constexpr int kRowH = 46;
+constexpr int kLabelY = 4;
+constexpr int kValueY = 23;
+/// Полоса под сообщение: ниже последней строки формы (62 + 9·46 = 476).
+constexpr int kErrorY = 480;
 /// Нижняя граница формы: до неё чистим строки.
 constexpr int kRowsBottom = kRowsY + static_cast<int>(DeviceSettingsScreen::kRowCount) * kRowH;
 
@@ -209,6 +209,11 @@ void DeviceSettingsScreen::row_value(Row r, char* out, size_t out_len) const
         snprintf(out, out_len, "%u%%", static_cast<unsigned>(devsettings::battery_value(_draft, which)));
         return;
     }
+    case Row::Tts:
+        snprintf(out, out_len, "%s — %s", _draft.tts_enabled ? "вкл" : "выкл",
+            _draft.tts_enabled ? "ответ читается сам" : "только по Ctrl+P");
+        return;
+    case Row::TtsVolume: snprintf(out, out_len, "%u%%", static_cast<unsigned>(_draft.tts_volume_percent)); return;
     case Row::Timezone: {
         // Показываем подпись из списка, а не POSIX-строку: «Екатеринбург
         // (UTC+5)» понятно, «YEKT-5» — нет.
@@ -271,6 +276,18 @@ bool DeviceSettingsScreen::adjust(Row r, int delta)
         _redraw_rows = true;
         return true;
     }
+    case Row::Tts:
+        // Выключатель: любой шаг меняет сторону.
+        _draft.tts_enabled = !_draft.tts_enabled;
+        _redraw_rows = true;
+        return true;
+    case Row::TtsVolume: {
+        const uint8_t next = devsettings::volume_step(_draft.tts_volume_percent, delta);
+        if (next == _draft.tts_volume_percent) return false;
+        _draft.tts_volume_percent = next;
+        _redraw_rows = true;
+        return true;
+    }
     case Row::Timezone: {
         const devsettings::Zone& zone = devsettings::zone_step(_draft.timezone, delta);
         if (strcmp(zone.posix, _draft.timezone) == 0) return false;
@@ -310,6 +327,8 @@ bool DeviceSettingsScreen::apply_step(devsettings::Param param, int delta)
     case devsettings::Param::Critical: return adjust(Row::Critical, delta);
     case devsettings::Param::Shutdown: return adjust(Row::Shutdown, delta);
     case devsettings::Param::Timezone: return adjust(Row::Timezone, delta);
+    case devsettings::Param::Tts: return adjust(Row::Tts, delta);
+    case devsettings::Param::TtsVolume: return adjust(Row::TtsVolume, delta);
     case devsettings::Param::Save: save(); return true;
     default: return false;
     }
@@ -421,6 +440,8 @@ void DeviceSettingsScreen::draw_row(Row r)
     case Row::Critical: name = devsettings::battery_name(devsettings::Battery::Critical); break;
     case Row::Shutdown: name = devsettings::battery_name(devsettings::Battery::Shutdown); break;
     case Row::Timezone: name = "Часовой пояс"; break;
+    case Row::Tts: name = "Озвучивать ответ"; break;
+    case Row::TtsVolume: name = "Громкость озвучки"; break;
     default: break;
     }
     ui::text(name, kMargin, y + kLabelY, sel ? TFT_YELLOW : kColorFaint);

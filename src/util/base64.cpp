@@ -113,4 +113,49 @@ bool decode(const char* in, size_t in_len, uint8_t* out, size_t out_cap, size_t*
     return true;
 }
 
+bool encode(const uint8_t* in, size_t in_len, char* out, size_t out_cap, size_t* out_len)
+{
+    static const char kAlphabet[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+    const size_t need = encoded_len(in_len);
+    if (need > out_cap) return false;
+    if (in_len == 0) {
+        if (out_len != nullptr) *out_len = 0;
+        return true;
+    }
+    if (in == nullptr || out == nullptr) return false;
+
+    size_t written = 0;
+    size_t i = 0;
+
+    // Полные тройки: 3 байта → 4 символа.
+    for (; i + 3 <= in_len; i += 3) {
+        const uint32_t v = (static_cast<uint32_t>(in[i]) << 16) | (static_cast<uint32_t>(in[i + 1]) << 8) |
+                           static_cast<uint32_t>(in[i + 2]);
+        out[written++] = kAlphabet[(v >> 18) & 0x3F];
+        out[written++] = kAlphabet[(v >> 12) & 0x3F];
+        out[written++] = kAlphabet[(v >> 6) & 0x3F];
+        out[written++] = kAlphabet[v & 0x3F];
+    }
+
+    // Хвост: один или два байта, остаток добивается `=`.
+    const size_t tail = in_len - i;
+    if (tail == 1) {
+        const uint32_t v = static_cast<uint32_t>(in[i]) << 16;
+        out[written++] = kAlphabet[(v >> 18) & 0x3F];
+        out[written++] = kAlphabet[(v >> 12) & 0x3F];
+        out[written++] = '=';
+        out[written++] = '=';
+    } else if (tail == 2) {
+        const uint32_t v = (static_cast<uint32_t>(in[i]) << 16) | (static_cast<uint32_t>(in[i + 1]) << 8);
+        out[written++] = kAlphabet[(v >> 18) & 0x3F];
+        out[written++] = kAlphabet[(v >> 12) & 0x3F];
+        out[written++] = kAlphabet[(v >> 6) & 0x3F];
+        out[written++] = '=';
+    }
+
+    if (out_len != nullptr) *out_len = written;
+    return true;
+}
+
 }  // namespace b64

@@ -94,7 +94,7 @@ public:
 private:
 public:
     /// Строк формы. Нужно отрисовке модуля, поэтому открыто.
-    static constexpr size_t kRowCount = 7;
+    static constexpr size_t kRowCount = 9;
 
 private:
     /// Строки формы, в порядке отображения.
@@ -106,6 +106,8 @@ private:
         Critical,
         Shutdown,
         Timezone,
+        Tts,
+        TtsVolume,
         Count,
     };
     static_assert(kRowCount == static_cast<size_t>(Row::Count), "kRowCount разошёлся с числом строк");

@@ -22,6 +22,9 @@ constexpr size_t kMaxUrl = 192;
 constexpr size_t kMaxApiKey = 160;
 constexpr size_t kMaxModel = 64;
 constexpr size_t kMaxTimezone = 32;
+/// Имена моделей и голоса голосового ввода-вывода (v2.0.0). 64 байта —
+/// длина самых длинных имён у RouterAI с запасом.
+constexpr size_t kMaxVoiceName = 64;
 
 /// Секреты. Хранятся только в NVS, в файл не попадают никогда.
 struct Secrets {
@@ -55,6 +58,33 @@ struct Config {
     uint8_t battery_shutdown_percent{5};
     /// Таймзона в формате POSIX: "MSK-3".
     char timezone[kMaxTimezone]{"MSK-3"};
+
+    // --- Голос (v2.0.0) ----------------------------------------------------
+    //
+    // Модели и голос — настройки, а не константы в коде: цены и доступность
+    // у провайдера меняются, и проверить другой голос должно быть можно без
+    // перепрошивки (правкой config.json с компьютера).
+    //
+    // Адрес API общий: голос ходит на тот же сервер, что и чат. Отдельный
+    // адрес означал бы второй ключ и вторую настройку Wi-Fi — за это никто
+    // не платит.
+
+    /// Модель распознавания речи.
+    char stt_model[kMaxVoiceName]{"openai/whisper-large-v3-turbo"};
+    /// Код языка распознавания; пусто — автоопределение.
+    char stt_language[8]{"ru"};
+    /// Модель синтеза речи.
+    char tts_model[kMaxVoiceName]{"qwen/qwen-audio-3.1-tts-flash"};
+    /// Голос синтеза. У qwen имя голоса включает модель, поэтому это
+    /// отдельная строка, а не «один из списка».
+    char tts_voice[kMaxVoiceName]{"qwen-audio-3.1-tts-flash-veter_ru"};
+    /// Громкость озвучки, проценты 0..100. Отдельно от системной громкости
+    /// M5Unified: та сбрасывается при `Speaker.begin()`, а здесь значение
+    /// живёт в config.json и применяется при каждом начале звука. 70 % —
+    /// «слышно в комнате», не орёт в тишине.
+    uint8_t tts_volume_percent{100};
+    /// Озвучивать ответ модели автоматически.
+    bool tts_enabled{false};
 };
 
 namespace defaults {
@@ -64,6 +94,10 @@ namespace defaults {
 constexpr const char* kApiBaseUrl = "https://routerai.ru/api/v1";
 constexpr const char* kApiModel = "~deepseek/deepseek-v4-flash-latest";
 constexpr const char* kTimezone = "MSK-3";
+constexpr const char* kSttModel = "openai/whisper-large-v3-turbo";
+constexpr const char* kSttLanguage = "ru";
+constexpr const char* kTtsModel = "qwen/qwen-audio-3.1-tts-flash";
+constexpr const char* kTtsVoice = "qwen-audio-3.1-tts-flash-veter_ru";
 
 }  // namespace defaults
 
