@@ -17,6 +17,7 @@
 #include <string.h>
 
 #include "ui/draw.h"
+#include "ui/softkeyboard.h"
 #include "ui/tray.h"
 
 namespace ui {
@@ -102,6 +103,69 @@ const char* hint_for(OtaScreen::Phase phase, OtaScreen::Tab tab, bool has_rows)
 const char* hint_for(const ui::OtaScreen::View& view)
 {
     return hint_for(view.phase, view.tab, view.releases != nullptr && view.releases->count > 0);
+}
+
+/// Кнопки панели для текущей фазы — те же действия, что в подсказке.
+///
+/// Обновление не то действие, которое стоит делать пальцем мимоходом, поэтому
+/// кнопок мало и они повторяют клавиши один в один: экран о них не знает.
+uint8_t soft_actions_for(const ui::OtaScreen::View& view, ui::SoftAction* out, uint8_t cap)
+{
+    const bool has_rows = view.releases != nullptr && view.releases->count > 0;
+    uint8_t n = 0;
+    const auto add = [&](ui::SoftAction a) {
+        if (n < cap) out[n++] = a;
+    };
+
+    if (view.tab == ui::OtaScreen::Tab::Github && view.phase == ui::OtaScreen::Phase::Idle) {
+        add(ui::soft_action_ctrl("Список", 'h'));
+        add(ui::soft_action_ctrl_special("С карты", keymap::Special::Tab));
+        add(ui::soft_action_special("Назад", keymap::Special::Escape));
+        return n;
+    }
+    switch (view.phase) {
+    case ui::OtaScreen::Phase::Idle:
+        add(ui::soft_action_special("Проверить", keymap::Special::Enter));
+        add(ui::soft_action_special("Назад", keymap::Special::Escape));
+        break;
+    case ui::OtaScreen::Phase::Verdict:
+        add(ui::soft_action_ctrl("Записать", 's'));
+        add(ui::soft_action_special("Проверить", keymap::Special::Enter));
+        add(ui::soft_action_special("Назад", keymap::Special::Escape));
+        break;
+    case ui::OtaScreen::Phase::Written: {
+        // «Перезагрузиться» без A164 иначе не нажать пальцем: R — одна буква.
+        ui::SoftAction r = ui::soft_action_char("Перезагрузка", 'r');
+        add(r);
+        add(ui::soft_action_special("Остаться", keymap::Special::Escape));
+        break;
+    }
+    case ui::OtaScreen::Phase::Failed:
+    case ui::OtaScreen::Phase::List:
+        if (view.phase == ui::OtaScreen::Phase::List && has_rows) {
+            add(ui::soft_action_special("Скачать", keymap::Special::Enter));
+        } else {
+            add(ui::soft_action_special("Проверить", keymap::Special::Enter));
+        }
+        add(ui::soft_action_ctrl("Обновить", 'h'));
+        add(ui::soft_action_ctrl_special("С карты", keymap::Special::Tab));
+        add(ui::soft_action_special("Назад", keymap::Special::Escape));
+        break;
+    // Идёт работа: нажимать нечего и не надо — питание трогать нельзя.
+    case ui::OtaScreen::Phase::Checking:
+    case ui::OtaScreen::Phase::Writing:
+    case ui::OtaScreen::Phase::Loading:
+    case ui::OtaScreen::Phase::Downloading: break;
+    }
+    return n;
+}
+
+/// Строка подсказки или кнопки панели на её месте.
+void draw_hint(const ui::OtaScreen::View& view)
+{
+    ui::SoftAction a[5];
+    const uint8_t n = soft_actions_for(view, a, 5);
+    if (ui::soft_hints(a, n, false)) ui::text(hint_for(view), kMargin, ui::kHintY, kColorFaint);
 }
 
 const char* title_for(OtaScreen::Phase phase)
@@ -518,7 +582,7 @@ void OtaScreen::draw()
             // «читаю список…» линия исчезла бы навсегда.
             M5.Display.fillRect(kMargin, ui::kHintY - 10, right - kMargin + kValuePad, 28, TFT_BLACK);
             M5.Display.drawFastHLine(kMargin, ui::kHintY - 8, right - kMargin + kValuePad, kColorFrame);
-            ui::text(hint_for(_view), kMargin, ui::kHintY, kColorFaint);
+            draw_hint(_view);
         }
 
         // Сдвиг списка (прокрутка, перечитывание) — строки съехали все сразу,
@@ -565,7 +629,7 @@ void OtaScreen::draw()
         // отрисовке рисуем их здесь, а при точечной — только если фаза другая.
         ui::text(title_for(_view.phase), kMargin, kTitleY, title_color(_view.phase));
         M5.Display.drawFastHLine(kMargin, ui::kHintY - 8, right - kMargin + kValuePad, kColorFrame);
-        ui::text(hint_for(_view), kMargin, ui::kHintY, kColorFaint);
+        draw_hint(_view);
 
         draw_tabs(_view.tab, right);
 
@@ -621,7 +685,7 @@ void OtaScreen::draw()
         ui::text(title_for(_view.phase), kMargin, kTitleY, title_color(_view.phase));
 
         M5.Display.fillRect(kMargin, ui::kHintY - 2, right - kMargin + kValuePad, 20, TFT_BLACK);
-        ui::text(hint_for(_view), kMargin, ui::kHintY, kColorFaint);
+        draw_hint(_view);
 
         if (_view.phase != Phase::Writing && _view.phase != Phase::Written && _view.phase != Phase::Downloading) {
             M5.Display.fillRect(kMargin, kBarY, right - kMargin, kBarH + 30, TFT_BLACK);

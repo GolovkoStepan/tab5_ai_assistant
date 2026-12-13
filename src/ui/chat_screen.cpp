@@ -19,6 +19,7 @@
 #include "app_config.h"
 #include "hw/clock.h"
 #include "ui/draw.h"
+#include "ui/softkeyboard.h"
 #include "ui/tray.h"
 #include "util/audio_gate.h"
 #include "util/chat_history.h"
@@ -38,12 +39,17 @@ namespace {
 constexpr int kMarginX = 16;
 constexpr int kTitleY = 8;
 constexpr int kFeedY = 48;
-constexpr int kFeedH = 510;
+constexpr int kFeedHFull = 510;
 constexpr int kLineH = 22;
-constexpr int kInputY = 566;
+constexpr int kInputYFull = 566;
 constexpr int kInputH = 46;
-constexpr int kStatusY = 620;
-constexpr int kErrorY = 652;
+constexpr int kStatusYFull = 620;
+constexpr int kErrorYFull = 652;
+
+// Когда внизу стоит полная экранная клавиатура (`ui::SoftKeyboard::kHeight`),
+// лента, поле ввода, строка статуса и ошибка поднимаются на её высоту.
+// Смещения считаются одной константой, а не правятся в шести местах: иначе
+// лента рисовалась бы поверх клавиш.
 
 /// Ширина полоски-маркера слева от сообщения.
 constexpr int kBarW = 4;
@@ -952,12 +958,20 @@ void ChatScreen::history_step(int direction)
 
 bool ChatScreen::onTouch(int x, int y)
 {
+    // Поле ввода — это «хочу печатать»: без A164 иначе не открыть буквы. Тап по
+    // полю разворачивает экранную клавиатуру, повторный — ничего не ломает.
+    if (y >= input_y() - 6 && y < input_y() + kInputH + 6) {
+        ui::soft_keyboard().show_full();
+        (void)x;
+        return true;
+    }
+
     // Касание области ленты прокручивает её: верхняя половина — вверх,
     // нижняя — вниз. Так экран работает и без клавиатуры.
-    if (y < kFeedY || y >= kFeedY + kFeedH) return false;
+    if (y < kFeedY || y >= kFeedY + feed_height()) return false;
 
     const size_t was = _scroll;
-    if (y < kFeedY + kFeedH / 2) {
+    if (y < kFeedY + feed_height() / 2) {
         const size_t max_scroll = total_lines() > visible_lines() ? total_lines() - visible_lines() : 0;
         _scroll = (_scroll + visible_lines() / 2 < max_scroll) ? _scroll + visible_lines() / 2 : max_scroll;
     } else {
@@ -2755,6 +2769,14 @@ bool ChatScreen::dirty() const
            _redraw_hints;
 }
 
+void ChatScreen::force_redraw()
+{
+    // Лента меряется под ширину и высоту области: после клавиатуры она другая,
+    // и прежние счётчики строк к ней не относятся.
+    _feed_valid = false;
+    _redraw_all = true;
+}
+
 // --- События ответа ---------------------------------------------------------
 
 void ChatScreen::on_answer_text(const char* text, size_t len)
@@ -2898,7 +2920,37 @@ size_t ChatScreen::total_lines()
 
 size_t ChatScreen::visible_lines() const
 {
-    return chatview::lines_per_page(kFeedH, kLineH);
+    return chatview::lines_per_page(feed_height(), kLineH);
+}
+
+bool ChatScreen::soft_keyboard_visible() const
+{
+    // Полная панель, а не полоса: полоса стоит на месте подсказок и ничего не
+    // накрывает.
+    return ui::soft_keyboard().full();
+}
+
+int ChatScreen::feed_height() const
+{
+    // Лента занимает всё до строки статуса. Без экранной клавиатуры — 510 px,
+    // с полной панелью — на её высоту меньше (берём из виджета, чтобы числа не
+    // разъехались): рисовать ленту под клавишами незачем.
+    return soft_keyboard_visible() ? kFeedHFull - ui::SoftKeyboard::kHeight : kFeedHFull;
+}
+
+int ChatScreen::input_y() const
+{
+    return soft_keyboard_visible() ? kInputYFull - ui::SoftKeyboard::kHeight : kInputYFull;
+}
+
+int ChatScreen::status_y() const
+{
+    return soft_keyboard_visible() ? kStatusYFull - ui::SoftKeyboard::kHeight : kStatusYFull;
+}
+
+int ChatScreen::error_y() const
+{
+    return soft_keyboard_visible() ? kErrorYFull - ui::SoftKeyboard::kHeight : kErrorYFull;
 }
 
 void ChatScreen::remeasure_last()
@@ -3072,7 +3124,7 @@ void ChatScreen::draw_scrollbar(size_t total, size_t max_lines)
     // ограничена feed_w - kMarginX, поэтому полоса не двоится и не мерцает.
     const int x = M5.Display.width() - kMarginX + kScrollGap / 2;
     const int track_top = kFeedY;
-    const int track_h = kFeedH;
+    const int track_h = feed_height();
 
     M5.Display.fillRect(x, track_top, kScrollW, track_h, kColorFrame);
 
@@ -3097,7 +3149,7 @@ void ChatScreen::draw_feed()
     const size_t count = _store->count();
     const size_t max_lines = visible_lines();
     const int feed_w = M5.Display.width();
-    const int feed_bottom = kFeedY + kFeedH;
+    const int feed_bottom = kFeedY + feed_height();
 
     // Клип по области ленты. Он обязательно нужен по вертикали: перенос по
     // числу символов приблизителен (в шрифте есть и полуширинные, и
@@ -3107,10 +3159,10 @@ void ChatScreen::draw_feed()
     // обрезалась бы и заливка строки (она идёт от края до края), и полосы по
     // 16 px слева и справа не обновлялись бы никогда — оставался бы мусор от
     // прошлого кадра. За пределы экрана текст и так не выйдет.
-    M5.Display.setClipRect(0, kFeedY, feed_w, kFeedH);
+    M5.Display.setClipRect(0, kFeedY, feed_w, feed_height());
 
     if (count == 0) {
-        M5.Display.fillRect(0, kFeedY, feed_w, kFeedH, TFT_BLACK);
+        M5.Display.fillRect(0, kFeedY, feed_w, feed_height(), TFT_BLACK);
         ui::text("Пусто. Наберите вопрос и нажмите Enter.", kTextX, kFeedY + 8, kColorFaint);
         M5.Display.clearClipRect();
         _feed_valid = false;
@@ -3131,7 +3183,7 @@ void ChatScreen::draw_feed()
 
     const chatview::Window win = chatview::compute(_line_counts, count, max_lines, _scroll);
     if (win.first_msg < 0) {
-        M5.Display.fillRect(0, kFeedY, feed_w, kFeedH, TFT_BLACK);
+        M5.Display.fillRect(0, kFeedY, feed_w, feed_height(), TFT_BLACK);
         M5.Display.clearClipRect();
         _feed_valid = false;
         return;
@@ -3174,7 +3226,7 @@ bool ChatScreen::shift_feed(size_t total, size_t max_lines)
     const chatview::Window old_win = chatview::compute(_line_counts, count, max_lines, _drawn_scroll);
     if (old_win.first_msg < 0 || old_win.lines_used != max_lines) return false;
 
-    if (shift >= kFeedH || shift <= -kFeedH) return false;
+    if (shift >= feed_height() || shift <= -feed_height()) return false;
 
     const chatview::Window win = chatview::compute(_line_counts, count, max_lines, _scroll);
     if (win.first_msg < 0 || win.lines_used != max_lines) return false;
@@ -3189,14 +3241,14 @@ bool ChatScreen::shift_feed(size_t total, size_t max_lines)
     if (shift > 0) {
         // Прокрутка вверх (к старым): изображение уезжает вниз, сверху
         // открывается полоса.
-        M5.Display.copyRect(0, kFeedY + shift, shift_w, kFeedH - shift, 0, kFeedY);
+        M5.Display.copyRect(0, kFeedY + shift, shift_w, feed_height() - shift, 0, kFeedY);
         paint_feed(win, kFeedY, kFeedY + shift);
     } else {
         // Прокрутка вниз (к новым): изображение уезжает вверх, полоса
         // открывается снизу.
         const int d = -shift;
-        M5.Display.copyRect(0, kFeedY, shift_w, kFeedH - d, 0, kFeedY + d);
-        paint_feed(win, kFeedY + kFeedH - d, kFeedY + kFeedH);
+        M5.Display.copyRect(0, kFeedY, shift_w, feed_height() - d, 0, kFeedY + d);
+        paint_feed(win, kFeedY + feed_height() - d, kFeedY + feed_height());
     }
 
     draw_scrollbar(total, max_lines);
@@ -3211,7 +3263,7 @@ void ChatScreen::paint_feed(const chatview::Window& win, int band_top, int band_
     const size_t max_lines = visible_lines();
     const size_t width = chars_per_line();
     const int feed_w = M5.Display.width();
-    const int feed_bottom = kFeedY + kFeedH;
+    const int feed_bottom = kFeedY + feed_height();
 
     // Строки прижаты к низу области: так свежий ответ виден целиком.
     int y = kFeedY + static_cast<int>(max_lines - win.lines_used) * kLineH;
@@ -3320,10 +3372,10 @@ void ChatScreen::paint_row(int y, int feed_w, const char* text, int text_x, uint
 
 void ChatScreen::draw_input_field()
 {
-    M5.Display.fillRect(0, kInputY - 6, M5.Display.width(), kInputH + 12, TFT_BLACK);
-    M5.Display.drawRect(kMarginX, kInputY, M5.Display.width() - 2 * kMarginX, kInputH, kColorFrame);
+    M5.Display.fillRect(0, input_y() - 6, M5.Display.width(), kInputH + 12, TFT_BLACK);
+    M5.Display.drawRect(kMarginX, input_y(), M5.Display.width() - 2 * kMarginX, kInputH, kColorFrame);
 
-    const int text_y = kInputY + (kInputH - 16) / 2;
+    const int text_y = input_y() + (kInputH - 16) / 2;
     const int text_x = kMarginX + 10;
     const int room = M5.Display.width() - 2 * kMarginX - 30;
 
@@ -3593,12 +3645,13 @@ void ChatScreen::draw_status_line(const char* left, const char* right)
     const int old_right_w = _status_right[0] != '\0' ? M5.Display.textWidth(_status_right) : 0;
     const statusline::Plan tail = statusline::plan(kMarginX, x_right, old_left_w, lw, old_right_w, rw);
 
-    if (tail.left_tail.w > 0) M5.Display.fillRect(tail.left_tail.x, kStatusY, tail.left_tail.w, kLineH + 2, TFT_BLACK);
+    if (tail.left_tail.w > 0)
+        M5.Display.fillRect(tail.left_tail.x, status_y(), tail.left_tail.w, kLineH + 2, TFT_BLACK);
     if (tail.right_tail.w > 0)
-        M5.Display.fillRect(tail.right_tail.x, kStatusY, tail.right_tail.w, kLineH + 2, TFT_BLACK);
+        M5.Display.fillRect(tail.right_tail.x, status_y(), tail.right_tail.w, kLineH + 2, TFT_BLACK);
 
-    if (rw > 0 && strcmp(rshow, _status_right) != 0) ui::text_right(rshow, x_right, kStatusY, kColorFaint);
-    if (lw > 0 && strcmp(lshow, _status_left) != 0) ui::text(lshow, kMarginX, kStatusY, kColorAssistant);
+    if (rw > 0 && strcmp(rshow, _status_right) != 0) ui::text_right(rshow, x_right, status_y(), kColorFaint);
+    if (lw > 0 && strcmp(lshow, _status_left) != 0) ui::text(lshow, kMarginX, status_y(), kColorAssistant);
 
     snprintf(_status_left, sizeof(_status_left), "%s", lshow);
     snprintf(_status_right, sizeof(_status_right), "%s", rshow);
@@ -3608,7 +3661,7 @@ void ChatScreen::draw_error()
 {
     // Полоса на всю ширину: у ошибки своя подложка, у подсказки — чёрный фон.
     // Раньше отказ сервера и «введите вопрос» были одной оранжевой строкой.
-    M5.Display.fillRect(0, kErrorY, M5.Display.width(), 30, _failed ? kColorErrorBg : TFT_BLACK);
+    M5.Display.fillRect(0, error_y(), M5.Display.width(), 30, _failed ? kColorErrorBg : TFT_BLACK);
 
     // Нет ни сообщения, ни ошибки, а сети нет — в этой же полосе стоит баннер
     // офлайн-режима. Место выбрано то же намеренно: вторая строка рядом
@@ -3621,7 +3674,7 @@ void ChatScreen::draw_error()
             char buf[192];
             const char* shown =
                 ui::fit_width(offline::banner_text(), M5.Display.width() - 2 * kMarginX, buf, sizeof(buf));
-            ui::text(shown, kMarginX, kErrorY, kColorDim);
+            ui::text(shown, kMarginX, error_y(), kColorDim);
         }
         return;
     }
@@ -3635,17 +3688,17 @@ void ChatScreen::draw_error()
         // text_plain, а не text: у text() под каждым глифом заливается фон
         // (по умолчанию чёрный). На тёмно-красной полосе это давало чёрные
         // прямоугольники вокруг букв — проверено на плате счётом пикселей.
-        ui::text_plain(shown, kMarginX, kErrorY, kColorError);
+        ui::text_plain(shown, kMarginX, error_y(), kColorError);
         return;
     }
 
     // Сообщение-подсказка: не ошибка, краснеть незачем.
-    ui::text(_error, kMarginX, kErrorY, kColorPartial);
+    ui::text(_error, kMarginX, error_y(), kColorPartial);
 }
 
 void ChatScreen::draw_hints()
 {
-    M5.Display.fillRect(0, ui::kHintY - 6, M5.Display.width(), 30, TFT_BLACK);
+    ui::soft_clear_hints();
 
     // Одна короткая строка. Раньше здесь были две колонки — «что делает
     // экран» слева и «куда уйти» справа, — и они перестали помещаться в
@@ -3656,21 +3709,47 @@ void ChatScreen::draw_hints()
     // «Esc — очистить ввод» сказано полностью: рядом есть «прервать», и
     // голое «Esc — очистить» путалось бы с остановкой ответа.
     if (_mode == Mode::Confirming) {
+        const ui::SoftAction a[] = {ui::soft_action_special("Удалить", keymap::Special::Enter),
+            ui::soft_action_special("Отмена", keymap::Special::Escape)};
+        if (!ui::soft_hints(a, 2)) return;
         ui::text("Удаление необратимо · Enter — удалить · Esc — отмена", kMarginX, ui::kHintY, kColorPartial);
         return;
     }
     if (_mode == Mode::Recording) {
         // Остановка — та же клавиша, что и начало: подсказка обязана это
         // сказать, иначе человек ищет «стоп» там, где его нет.
+        const ui::SoftAction a[] = {
+            ui::soft_action_ctrl("Стоп", 'e'), ui::soft_action_special("Отмена", keymap::Special::Escape)};
+        if (!ui::soft_hints(a, 2)) return;
         ui::text("Ctrl+E — остановить и распознать · Esc — отмена записи", kMarginX, ui::kHintY, kColorPartial);
         return;
     }
     if (_mode == Mode::Transcribing || _mode == Mode::Speaking) {
+        const ui::SoftAction a[] = {ui::soft_action_special("Прервать", keymap::Special::Escape)};
+        if (!ui::soft_hints(a, 1)) return;
         ui::text("Esc — прервать голосовую работу", kMarginX, ui::kHintY, kColorPartial);
         return;
     }
-    ui::text("Enter — отправить · ↑↓ — прокрутка · Ctrl+E — голосом · Ctrl+P — озвучить · Ctrl+M — меню", kMarginX,
-        ui::kHintY, kColorFaint);
+
+    // Покой: шесть действий пальцем. Они повторяют клавиши один в один,
+    // поэтому экран о них не знает — события уйдут в его же ветки `onKey`.
+    if (_mode == Mode::Idle) {
+        const ui::SoftAction a[] = {ui::soft_action_ctrl("Голос", 'e'), ui::soft_action_ctrl("Озвучить", 'p'),
+            ui::soft_action_ctrl("Новый", 'n'), ui::soft_action_ctrl("В архив", 's'),
+            ui::soft_action_ctrl("Архив", 'o'), ui::soft_action_ctrl("Меню", 'm')};
+        if (!ui::soft_hints(a, 6)) return;
+    } else {
+        // Идёт ответ: отправлять и сохранять нечего, остаётся прервать.
+        const ui::SoftAction a[] = {ui::soft_action_special("Прервать", keymap::Special::Escape)};
+        if (!ui::soft_hints(a, 1)) return;
+    }
+    // Подсказку печатаем только когда панели нет: с ней место занимают кнопки.
+    // «В архив» (Ctrl+S) в строке не упомянут — она и без того длинная, а пункт
+    // есть в меню Ctrl+M; пальцем это действие делает кнопка.
+    if (!ui::soft_ui_enabled()) {
+        ui::text("Enter — отправить · ↑↓ — прокрутка · Ctrl+E — голосом · Ctrl+P — озвучить · Ctrl+M — меню", kMarginX,
+            ui::kHintY, kColorFaint);
+    }
 }
 
 }  // namespace ui

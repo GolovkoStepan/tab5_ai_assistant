@@ -15,6 +15,7 @@
 #include <M5Unified.h>
 
 #include "ui/draw.h"
+#include "ui/softkeyboard.h"
 #include "ui/tray.h"
 
 namespace ui {
@@ -92,9 +93,11 @@ constexpr Section kSections[] = {
     {"Везде",
         {
             "Ctrl+Space — раскладка ЙЦУКЕН / латиница",
+            // Без A164 вместо строки подсказок внизу стоит панель с кнопками.
+            // Сказать об этом важнее, чем повторить «Esc — назад».
+            "Без A164 внизу кнопки · «Клавиши» — буквы",
             "Ctrl+G — параметры · Ctrl+M — меню",
             "Ctrl+U — обновление · Ctrl+I — о программе",
-            "Ctrl+D — диагностика · Esc — назад",
         }},
     // Обновление — единственный раздел, где клавиши зависят от вкладки, и
     // спутать их легко: Enter на «С GitHub» скачивает, на «С карты» только
@@ -156,6 +159,11 @@ bool HelpScreen::onKey(const hw::KeyEvent& ev)
     return false;
 }
 
+void HelpScreen::force_redraw()
+{
+    _redraw_all = true;
+}
+
 bool HelpScreen::onTouch(int x, int y)
 {
     if (x >= kLeftW) return false;
@@ -187,6 +195,11 @@ void HelpScreen::draw()
         // «Ctrl+M — закрыть» стояла справа в шапке, то есть на месте трея:
         // подсказка про закрытие оказывалась в том углу, который читают как
         // состояние устройства, и спорила со значками Wi-Fi и батареи.
+        // Кнопки вместо подсказки, когда A164 нет: стрелки в полосе панели, а
+        // здесь — открыть и закрыть.
+        const ui::SoftAction a[] = {ui::soft_action_special("Открыть", keymap::Special::Enter),
+            ui::soft_action_special("Закрыть", keymap::Special::Escape)};
+        if (!ui::soft_hints(a, 2, false)) return;
         ui::text("↑ ↓ — выбор · Enter — открыть · Esc или Ctrl+M — закрыть", kMargin, ui::kHintY, kColorFaint);
         return;
     }

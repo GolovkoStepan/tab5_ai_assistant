@@ -11,6 +11,7 @@
 
 #include "app_config.h"
 #include "ui/draw.h"
+#include "ui/softkeyboard.h"
 #include "ui/tray.h"
 
 namespace ui {
@@ -22,11 +23,22 @@ constexpr int kTitleY = 14;
 constexpr int kListY = 74;
 constexpr int kRowH = 40;
 
-/// Область ошибки — между списком и подсказками.
-constexpr int kErrorY = ui::kHintY - 34;
+/// Область ошибки без экранной клавиатуры — между списком и подсказками.
+constexpr int kErrorYFull = ui::kHintY - 34;
 
-/// Сколько строк помещается между списком и областью ошибки.
-constexpr int kVisibleRows = (kErrorY - 8 - kListY) / kRowH;
+/// Область ошибки и число строк с учётом полной панели.
+///
+/// В режиме пароля буквы развёрнуты всегда (печатать надо), и без сдвига
+/// «Пароль: от 8 до 63 символов» оказалось бы под клавишами — то есть отказ
+/// подключения был бы невидим.
+int error_y()
+{
+    return kErrorYFull + ui::soft_shift();
+}
+int visible_rows()
+{
+    return (error_y() - 8 - kListY) / kRowH;
+}
 
 constexpr uint16_t kColorSelected = 0x0320;  // тёмно-зелёный
 constexpr uint16_t kColorDim = TFT_LIGHTGRAY;
@@ -124,6 +136,13 @@ void WifiScreen::onExit()
 void WifiScreen::enter_mode(Mode m)
 {
     if (_mode == m) return;
+    // Пароль набирают пальцем: без A164 нужны буквы. На выходе из ввода
+    // панель снова становится полосой — экрану больше нечего печатать.
+    if (m == Mode::Password) {
+        ui::soft_keyboard().show_full();
+    } else if (_mode == Mode::Password) {
+        ui::soft_keyboard().show_bar();
+    }
     _mode = m;
     _redraw_all = true;
     _error[0] = '\0';
@@ -226,12 +245,12 @@ bool WifiScreen::onTouch(int x, int y)
     // Нижняя граница — начало области ошибки: там уже не строки списка.
     // Верхнюю проверяем строго: при y чуть выше kListY целочисленное деление
     // отрицательной разности даёт 0 и «выбирало» бы первую строку.
-    if (x < 0 || y < kListY || y >= kListY + kVisibleRows * kRowH) return false;
+    if (x < 0 || y < kListY || y >= kListY + visible_rows() * kRowH) return false;
 
     const int row = (y - kListY) / kRowH;
 
     int first = 0;
-    if (_selected >= kVisibleRows) first = _selected - kVisibleRows + 1;
+    if (_selected >= visible_rows()) first = _selected - visible_rows() + 1;
     const int idx = first + row;
     if (idx < 0 || idx >= static_cast<int>(_list.count)) return false;
 
@@ -448,6 +467,11 @@ bool WifiScreen::dirty() const
            _redraw_hints;
 }
 
+void WifiScreen::force_redraw()
+{
+    _redraw_all = true;
+}
+
 // --- Отрисовка --------------------------------------------------------------
 
 void WifiScreen::draw()
@@ -494,7 +518,7 @@ void WifiScreen::draw()
     }
     if (_redraw_list) {
         _redraw_list = false;
-        clear_band(kListY - 4, kVisibleRows * kRowH + 8);
+        clear_band(kListY - 4, visible_rows() * kRowH + 8);
         draw_list();
     }
     if (_redraw_field) {
@@ -571,9 +595,9 @@ void WifiScreen::draw_list()
 
     // Прокрутка окном: _selected всегда внутри видимого диапазона.
     int first = 0;
-    if (_selected >= kVisibleRows) first = _selected - kVisibleRows + 1;
+    if (_selected >= visible_rows()) first = _selected - visible_rows() + 1;
 
-    for (int i = 0; i < kVisibleRows; ++i) {
+    for (int i = 0; i < visible_rows(); ++i) {
         const int idx = first + i;
         if (idx >= static_cast<int>(_list.count)) break;
 
@@ -598,12 +622,12 @@ void WifiScreen::draw_list()
     }
 
     // Полоса прокрутки: видно, что список длиннее окна.
-    if (_list.count > kVisibleRows) {
-        const int track_h = kVisibleRows * kRowH;
+    if (_list.count > visible_rows()) {
+        const int track_h = visible_rows() * kRowH;
         const int x = M5.Display.width() - 5;
         M5.Display.fillRect(x, kListY, 3, track_h, kColorFrame);
-        const int thumb_h = track_h * kVisibleRows / _list.count;
-        const int thumb_y = kListY + (track_h - thumb_h) * first / (_list.count - kVisibleRows);
+        const int thumb_h = track_h * visible_rows() / _list.count;
+        const int thumb_y = kListY + (track_h - thumb_h) * first / (_list.count - visible_rows());
         M5.Display.fillRect(x, thumb_y, 3, thumb_h, TFT_LIGHTGRAY);
     }
 }
@@ -686,12 +710,29 @@ void WifiScreen::draw_progress()
 
 void WifiScreen::draw_error()
 {
-    clear_band(kErrorY, 26);
-    if (_error[0]) ui::text(_error, kMargin, kErrorY, kColorBad);
+    clear_band(error_y(), 26);
+    if (_error[0]) ui::text(_error, kMargin, error_y(), kColorBad);
 }
 
 void WifiScreen::draw_hints()
 {
+    // Без A164 «Enter — подключиться» пальцем не нажать, поэтому здесь кнопки.
+    // Их события — те же клавиши, что и в подсказке: экран о них не знает.
+    if (_mode == Mode::Password) {
+        const ui::SoftAction a[] = {ui::soft_action_special("Войти", keymap::Special::Enter),
+            ui::soft_action_special("Назад", keymap::Special::Escape)};
+        if (!ui::soft_hints(a, 2)) return;
+    } else if (_mode == Mode::List || _mode == Mode::Scanning) {
+        // Букв в списке сетей нет: выбор и скан — стрелки и кнопки.
+        const ui::SoftAction a[] = {ui::soft_action_special("Войти", keymap::Special::Enter),
+            ui::soft_action_special("Скан", keymap::Special::Delete),
+            ui::soft_action_special("Назад", keymap::Special::Escape)};
+        if (!ui::soft_hints(a, 3, false)) return;
+    } else {
+        const ui::SoftAction a[] = {ui::soft_action_special("Назад", keymap::Special::Escape)};
+        if (!ui::soft_hints(a, 1, false)) return;
+    }
+
     const char* hint = "";
     switch (_mode) {
     case Mode::PowerUp: hint = "Включение радио… · Esc — назад"; break;

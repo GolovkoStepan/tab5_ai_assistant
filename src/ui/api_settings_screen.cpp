@@ -13,6 +13,7 @@
 
 #include "app_config.h"
 #include "ui/draw.h"
+#include "ui/softkeyboard.h"
 #include "ui/tray.h"
 #include "util/api_key.h"
 
@@ -28,6 +29,10 @@ constexpr int kLabelY = 6;
 constexpr int kValueY = 30;
 /// Полоса ошибки ниже последней строки формы: полей стало семь (с веб-поиском),
 /// и прежние 400 px накрыли бы строку «Источников».
+///
+/// В режиме правки полная панель начинается сразу под формой (510 против 522),
+/// и сдвигать эту полосу некуда: выше — поля. Поэтому ошибка в правке уходит в
+/// полосу самой панели (см. draw_error).
 constexpr int kErrorY = 540;
 
 constexpr uint16_t kColorSelected = 0x0320;  // тёмно-зелёный
@@ -349,6 +354,8 @@ void ApiSettingsScreen::begin_edit()
     if (field_buffer(_selected, &cap) == nullptr) return;
 
     _mode = Mode::Editing;
+    // Правка поля — ввод текста: без A164 нужны буквы и цифры.
+    ui::soft_keyboard().show_full();
     caret_to_end_of_field();
     _error[0] = '\0';
     _notice_ok = false;
@@ -365,6 +372,7 @@ void ApiSettingsScreen::cancel_edit()
     _api_key[0] = '\0';
 
     _mode = Mode::Browsing;
+    ui::soft_keyboard().show_bar();
     _caret = 0;
     _redraw_rows = true;
     _redraw_hints = true;
@@ -373,6 +381,7 @@ void ApiSettingsScreen::cancel_edit()
 void ApiSettingsScreen::confirm_edit()
 {
     _mode = Mode::Browsing;
+    ui::soft_keyboard().show_bar();
     _caret = 0;
 
     // Пустой адрес или модель — почти наверняка случайное стирание. Сохранить
@@ -449,6 +458,11 @@ void ApiSettingsScreen::tick()
 bool ApiSettingsScreen::dirty() const
 {
     return _redraw_all || _redraw_rows || _redraw_error || _redraw_hints;
+}
+
+void ApiSettingsScreen::force_redraw()
+{
+    _redraw_all = true;
 }
 
 // --- Сохранение -------------------------------------------------------------
@@ -740,6 +754,15 @@ void ApiSettingsScreen::draw_field_row(Field f)
 
 void ApiSettingsScreen::draw_error()
 {
+    // Полная панель накрывает полосу ошибки, а сдвигать её некуда: выше поля
+    // формы. Показываем сообщение в полосе панели — там оно тоже видно и
+    // подписано тем же цветом.
+    if (ui::soft_keyboard().full()) {
+        ui::soft_keyboard().set_status(_error[0] != '\0' ? _error : nullptr);
+        return;
+    }
+    ui::soft_keyboard().set_status(nullptr);
+
     clear_band(kErrorY, 60);
     if (_error[0] == '\0') return;
 
@@ -748,12 +771,23 @@ void ApiSettingsScreen::draw_error()
 
 void ApiSettingsScreen::draw_hints()
 {
-    clear_band(ui::kHintY - 8, M5.Display.height() - (ui::kHintY - 8));
+    ui::soft_clear_hints();
 
+    // Кнопки вместо подсказок, когда A164 нет. События — те же клавиши, что и
+    // в подсказке: экран о существовании панели не знает.
     if (_mode == Mode::Editing) {
+        const ui::SoftAction a[] = {ui::soft_action_special("Принять", keymap::Special::Enter),
+            ui::soft_action_special("Отмена", keymap::Special::Escape)};
+        if (!ui::soft_hints(a, 2)) return;
         ui::text("← → — по символам · Ctrl+← → — в начало/конец · Delete — удалить · Enter — принять · Esc — отмена",
             kMargin, ui::kHintY, kColorFaint);
     } else {
+        // В форме буквы не нужны: значения меняются стрелками, а печатать
+        // нечего. Буквы появятся при входе в правку — begin_edit позовёт
+        // show_full, и следующий кадр поставит allow_full снова.
+        const ui::SoftAction a[] = {
+            ui::soft_action_ctrl("Сохранить", 's'), ui::soft_action_special("Назад", keymap::Special::Escape)};
+        if (!ui::soft_hints(a, 2, false)) return;
         ui::text("↑↓ — выбор · Enter — правка/шаг · ←→ — значение · Ctrl+S — сохранить · Esc — выход", kMargin,
             ui::kHintY, kColorFaint);
     }

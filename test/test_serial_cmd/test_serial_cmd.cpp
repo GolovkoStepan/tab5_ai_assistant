@@ -988,6 +988,129 @@ void test_key_prefix_word_is_not_key()
         static_cast<int>(serialcmd::Kind::Unknown), static_cast<int>(serialcmd::parse("keyboard", 8, &text, &len)));
 }
 
+/// `soft` — состояние панели; подкоманды режима и нажатий.
+void test_soft_state_and_modes()
+{
+    const char* text = nullptr;
+    size_t len = 0;
+
+    const int kind = static_cast<int>(serialcmd::Kind::Soft);
+    TEST_ASSERT_EQUAL_INT(kind, static_cast<int>(serialcmd::parse("soft", 4, &text, &len)));
+    TEST_ASSERT_EQUAL_INT(kind, static_cast<int>(serialcmd::parse("soft   ", 7, &text, &len)));
+
+    TEST_ASSERT_EQUAL_INT(
+        static_cast<int>(serialcmd::SoftArgs::Step::State), static_cast<int>(serialcmd::parse_soft("soft", 4).step));
+    TEST_ASSERT_EQUAL_INT(static_cast<int>(serialcmd::SoftArgs::Step::Full),
+        static_cast<int>(serialcmd::parse_soft("soft full", 9).step));
+    TEST_ASSERT_EQUAL_INT(
+        static_cast<int>(serialcmd::SoftArgs::Step::Bar), static_cast<int>(serialcmd::parse_soft("SOFT BAR", 8).step));
+    TEST_ASSERT_TRUE(serialcmd::parse_soft("soft full", 9).valid);
+}
+
+/// `soft tap <x> <y>` — тап по координатам.
+void test_soft_tap()
+{
+    const serialcmd::SoftArgs a = serialcmd::parse_soft("soft tap 100 700", 16);
+    TEST_ASSERT_TRUE(a.valid);
+    TEST_ASSERT_EQUAL_INT(static_cast<int>(serialcmd::SoftArgs::Step::Tap), static_cast<int>(a.step));
+    TEST_ASSERT_EQUAL_INT(100, a.x);
+    TEST_ASSERT_EQUAL_INT(700, a.y);
+
+    // Лишние пробелы не мешают.
+    const serialcmd::SoftArgs b = serialcmd::parse_soft("soft  tap  12   34", 18);
+    TEST_ASSERT_TRUE(b.valid);
+    TEST_ASSERT_EQUAL_INT(12, b.x);
+    TEST_ASSERT_EQUAL_INT(34, b.y);
+
+    // Одно число — не тап: угадывать координату незачем.
+    TEST_ASSERT_FALSE(serialcmd::parse_soft("soft tap 100", 12).valid);
+    TEST_ASSERT_FALSE(serialcmd::parse_soft("soft tap", 8).valid);
+    TEST_ASSERT_FALSE(serialcmd::parse_soft("soft tap x y", 12).valid);
+}
+
+/// `soft press <подпись>` — нажатие клавиши по подписи.
+void test_soft_press()
+{
+    const serialcmd::SoftArgs a = serialcmd::parse_soft("soft press Сохранить", 20);
+    TEST_ASSERT_TRUE(a.valid);
+    TEST_ASSERT_EQUAL_INT(static_cast<int>(serialcmd::SoftArgs::Step::Press), static_cast<int>(a.step));
+    TEST_ASSERT_EQUAL_INT(9, static_cast<int>(a.label_len));
+    TEST_ASSERT_EQUAL_STRING_LEN("Сохранить", a.label, a.label_len);
+
+    // Подпись может быть и одной буквой.
+    const serialcmd::SoftArgs b = serialcmd::parse_soft("soft press й", 14);
+    TEST_ASSERT_TRUE(b.valid);
+    TEST_ASSERT_EQUAL_STRING_LEN("й", b.label, b.label_len);
+
+    // Без подписи — не команда.
+    TEST_ASSERT_FALSE(serialcmd::parse_soft("soft press", 10).valid);
+}
+
+/// `soft action <n>` и `soft arrow <имя>`.
+void test_soft_action_and_arrow()
+{
+    const serialcmd::SoftArgs a = serialcmd::parse_soft("soft action 0", 13);
+    TEST_ASSERT_TRUE(a.valid);
+    TEST_ASSERT_EQUAL_INT(static_cast<int>(serialcmd::SoftArgs::Step::Action), static_cast<int>(a.step));
+    TEST_ASSERT_EQUAL_INT(0, a.index);
+
+    TEST_ASSERT_EQUAL_INT(5, serialcmd::parse_soft("soft action 5", 13).index);
+    // Мусор в хвосте: «soft action 1 два» не должен нажать первую кнопку.
+    TEST_ASSERT_FALSE(serialcmd::parse_soft("soft action 1 два", 15).valid);
+    TEST_ASSERT_FALSE(serialcmd::parse_soft("soft action", 11).valid);
+
+    const serialcmd::SoftArgs l = serialcmd::parse_soft("soft arrow left", 15);
+    TEST_ASSERT_TRUE(l.valid);
+    TEST_ASSERT_EQUAL_INT(static_cast<int>(serialcmd::SoftArgs::Step::Arrow), static_cast<int>(l.step));
+    TEST_ASSERT_EQUAL_INT(0, l.arrow);
+    TEST_ASSERT_EQUAL_INT(1, serialcmd::parse_soft("soft arrow up", 13).arrow);
+    TEST_ASSERT_EQUAL_INT(2, serialcmd::parse_soft("soft arrow down", 15).arrow);
+    TEST_ASSERT_EQUAL_INT(3, serialcmd::parse_soft("soft arrow right", 16).arrow);
+    TEST_ASSERT_FALSE(serialcmd::parse_soft("soft arrow sideways", 19).valid);
+}
+
+/// «soft mode» и «soft pixels» — без аргументов; лишнее слово — промах.
+void test_soft_mode_and_pixels()
+{
+    const serialcmd::SoftArgs m = serialcmd::parse_soft("soft mode", 9);
+    TEST_ASSERT_TRUE(m.valid);
+    TEST_ASSERT_EQUAL_INT(static_cast<int>(serialcmd::SoftArgs::Step::Mode), static_cast<int>(m.step));
+
+    const serialcmd::SoftArgs px = serialcmd::parse_soft("soft pixels", 11);
+    TEST_ASSERT_TRUE(px.valid);
+    TEST_ASSERT_EQUAL_INT(static_cast<int>(serialcmd::SoftArgs::Step::Pixels), static_cast<int>(px.step));
+
+    // Лишний аргумент — не «mode чего-то», а промах: молча угадывать нельзя.
+    TEST_ASSERT_FALSE(serialcmd::parse_soft("soft mode 1", 11).valid);
+    TEST_ASSERT_FALSE(serialcmd::parse_soft("soft pixels all", 15).valid);
+}
+
+/// Незнакомый шаг — подсказка, а не молчаливое «понял как получилось».
+void test_soft_rejects_unknown_step()
+{
+    const char* text = nullptr;
+    size_t len = 0;
+    TEST_ASSERT_EQUAL_INT(
+        static_cast<int>(serialcmd::Kind::Help), static_cast<int>(serialcmd::parse("soft blue", 9, &text, &len)));
+    TEST_ASSERT_FALSE(serialcmd::parse_soft("soft blue", 9).valid);
+}
+
+/// Слово, начинающееся с «soft», остаётся вопросом модели.
+void test_soft_prefix_word_is_not_soft()
+{
+    const char* text = nullptr;
+    size_t len = 0;
+    TEST_ASSERT_EQUAL_INT(
+        static_cast<int>(serialcmd::Kind::Unknown), static_cast<int>(serialcmd::parse("softly", 6, &text, &len)));
+}
+
+/// Подсказка называет команду.
+void test_help_mentions_soft()
+{
+    TEST_ASSERT_NOT_NULL(strstr(serialcmd::help_text(), "soft"));
+    TEST_ASSERT_NOT_NULL(strstr(serialcmd::soft_help_text(), "soft press"));
+}
+
 int main(int, char**)
 {
     UNITY_BEGIN();
@@ -1070,5 +1193,13 @@ int main(int, char**)
     RUN_TEST(test_key_cyrillic);
     RUN_TEST(test_key_rejects_garbage);
     RUN_TEST(test_key_prefix_word_is_not_key);
+    RUN_TEST(test_soft_state_and_modes);
+    RUN_TEST(test_soft_tap);
+    RUN_TEST(test_soft_press);
+    RUN_TEST(test_soft_action_and_arrow);
+    RUN_TEST(test_soft_mode_and_pixels);
+    RUN_TEST(test_soft_rejects_unknown_step);
+    RUN_TEST(test_soft_prefix_word_is_not_soft);
+    RUN_TEST(test_help_mentions_soft);
     return UNITY_END();
 }

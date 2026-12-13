@@ -18,6 +18,7 @@
 #include <string.h>
 
 #include "ui/draw.h"
+#include "ui/softkeyboard.h"
 #include "ui/tray.h"
 #include "util/chat_list.h"
 #include "util/list_page.h"
@@ -31,15 +32,28 @@ constexpr int kMargin = 16;
 constexpr int kTitleY = 12;
 constexpr int kListY = 76;
 constexpr int kRowH = 34;
-/// Сколько строк видно. Окно списка кончается выше нижней полосы (76 +
-/// 15·34 = 586), иначе перерисовка списка стирала бы её верх.
-constexpr int kVisibleRows = 15;
+/// Нижняя полоса без экранной клавиатуры: подтверждение удаления и ошибка.
+/// Начинается ровно там, где кончается список (76 + 15·34 = 586): щель между
+/// ними осталась бы от предыдущего экрана — на плате в ней висело поле ввода
+/// чата («Вопрос…»).
+constexpr int kFooterYFull = kListY + 15 * kRowH;
 
-/// Нижняя полоса: подтверждение удаления и ошибка. Начинается ровно там, где
-/// кончается список (76 + 15·34 = 586): щель между ними осталась бы от
-/// предыдущего экрана — на плате в ней висело поле ввода чата («Вопрос…»).
-constexpr int kFooterY = kListY + kVisibleRows * kRowH;
-constexpr int kErrorY = kFooterY + 34;
+/// Нижняя полоса с учётом полной панели: без A164 человек может развернуть
+/// клавиши и в списке, тогда строки под ними были бы накрыты.
+int footer_y()
+{
+    return kFooterYFull + ui::soft_shift();
+}
+int error_y()
+{
+    return footer_y() + 34;
+}
+
+/// Сколько строк видно: от начала списка до нижней полосы.
+int visible_rows()
+{
+    return (footer_y() - kListY) / kRowH;
+}
 
 /// Ширина полосы прокрутки. Три пикселя на экране 1280 — это почти невидимая
 /// нить, а ползунок по ней ещё и делится на части перерисовкой строк.
@@ -186,6 +200,8 @@ void ThreadsScreen::begin_search()
     _armed_slug[0] = '\0';
     _armed_title[0] = '\0';
     _searching = true;
+    // Поиск набирают пальцем: без A164 нужны буквы.
+    ui::soft_keyboard().show_full();
     _query[0] = '\0';
     _error[0] = '\0';
     _notice_ok = false;
@@ -199,6 +215,7 @@ void ThreadsScreen::run_search()
     _page_offset = 0;
     _from_search = true;
     _searching = false;
+    ui::soft_keyboard().show_bar();
     _selected = 0;
     _first = 0;
     reload_page();
@@ -225,6 +242,7 @@ void ThreadsScreen::clear_search()
 {
     _from_search = false;
     _searching = false;
+    ui::soft_keyboard().show_bar();
     _query[0] = '\0';
     reload();
     if (_selected >= static_cast<int>(_count)) _selected = _count > 0 ? static_cast<int>(_count) - 1 : 0;
@@ -247,14 +265,14 @@ void ThreadsScreen::draw_selection()
 void ThreadsScreen::clamp_scroll()
 {
     const int count = static_cast<int>(_count);
-    if (count <= kVisibleRows) {
+    if (count <= visible_rows()) {
         _first = 0;
         return;
     }
     if (_first > _selected) _first = _selected;
-    if (_selected >= _first + kVisibleRows) _first = _selected - kVisibleRows + 1;
+    if (_selected >= _first + visible_rows()) _first = _selected - visible_rows() + 1;
     if (_first < 0) _first = 0;
-    if (_first > count - kVisibleRows) _first = count - kVisibleRows;
+    if (_first > count - visible_rows()) _first = count - visible_rows();
 }
 
 bool ThreadsScreen::onKey(const hw::KeyEvent& ev)
@@ -390,11 +408,19 @@ bool ThreadsScreen::onKey(const hw::KeyEvent& ev)
     }
 }
 
+void ThreadsScreen::force_redraw()
+{
+    // Список под панелью укорачивается: нарисованные строки к прежней высоте
+    // больше не относятся.
+    _list_valid = false;
+    _redraw_all = true;
+}
+
 bool ThreadsScreen::onTouch(int x, int y)
 {
     (void)x;
     if (_store == nullptr) return true;
-    if (y < kListY || y >= kListY + kVisibleRows * kRowH) return false;
+    if (y < kListY || y >= kListY + visible_rows() * kRowH) return false;
 
     const int row = _first + (y - kListY) / kRowH;
     if (row < 0 || row >= static_cast<int>(_count)) return false;
@@ -599,7 +625,7 @@ void ThreadsScreen::draw_header()
 
 void ThreadsScreen::draw_list()
 {
-    const int list_h = kVisibleRows * kRowH;
+    const int list_h = visible_rows() * kRowH;
 
     if (_count == 0) {
         M5.Display.fillRect(0, kListY, scrollbar_x(), list_h, TFT_BLACK);
@@ -614,7 +640,7 @@ void ThreadsScreen::draw_list()
     // текстом. Заливка 1280×510 стоит десятки миллисекунд, и всё это время на
     // месте списка пусто — панель сканирует единственный фреймбуфер.
     int rows = 0;
-    for (int i = 0; i < kVisibleRows; ++i) {
+    for (int i = 0; i < visible_rows(); ++i) {
         if (_first + i >= static_cast<int>(_count)) break;
         draw_row(i, true);
         ++rows;
@@ -622,7 +648,7 @@ void ThreadsScreen::draw_list()
 
     // Список стал короче — хвост области надо почистить, иначе останутся
     // строки прежнего списка.
-    if (rows < kVisibleRows) {
+    if (rows < visible_rows()) {
         const int from = kListY + rows * kRowH;
         M5.Display.fillRect(0, from, scrollbar_x(), kListY + list_h - from, TFT_BLACK);
     }
@@ -647,7 +673,7 @@ bool ThreadsScreen::shift_list()
 
     // Сдвиг имеет смысл только когда список длиннее окна: иначе строки прижаты
     // к верху, и сдвиг разъехался бы с содержимым.
-    if (_count <= static_cast<size_t>(kVisibleRows)) return false;
+    if (_count <= static_cast<size_t>(visible_rows())) return false;
 
     // Окно сдвигается ровно на одну строку: так работает клавиатурный выбор, и
     // изображение при этом уезжает на kRowH.
@@ -655,7 +681,7 @@ bool ThreadsScreen::shift_list()
     if (dy != 1 && dy != -1) return false;
 
     const int shift = dy * kRowH;
-    const int list_h = kVisibleRows * kRowH;
+    const int list_h = visible_rows() * kRowH;
 
     // Копируем только содержимое, не задевая столбец полосы: иначе на время
     // кадра полоса уехала бы вместе с текстом. Ползунок всё равно надо
@@ -667,7 +693,7 @@ bool ThreadsScreen::shift_list()
         // изображение уезжает ВВЕРХ, снизу открывается новая строка.
         const int d = shift;
         M5.Display.copyRect(0, kListY, shift_w, list_h - d, 0, kListY + d);
-        draw_row(kVisibleRows - 1, true);
+        draw_row(visible_rows() - 1, true);
     } else {
         // Окно ушло вверх по списку: изображение уезжает ВНИЗ, сверху
         // открывается новая строка.
@@ -688,7 +714,7 @@ bool ThreadsScreen::shift_list()
 
 void ThreadsScreen::draw_row(int row, bool fill_bg)
 {
-    if (row < 0 || row >= kVisibleRows) return;
+    if (row < 0 || row >= visible_rows()) return;
 
     const int idx = _first + row;
     if (idx < 0 || idx >= static_cast<int>(_count)) return;
@@ -760,21 +786,21 @@ void ThreadsScreen::draw_row(int row, bool fill_bg)
 void ThreadsScreen::draw_scrollbar()
 {
     const int track_top = kListY;
-    const int track_h = kVisibleRows * kRowH;
+    const int track_h = visible_rows() * kRowH;
     const int x = scrollbar_x();
 
     // Сам столбец чистим всегда: после сдвига изображения ползунок с прежнего
     // места остался бы висеть, если полоса стала не нужна.
     M5.Display.fillRect(x, track_top, kScrollW, track_h, TFT_BLACK);
-    if (_count <= static_cast<size_t>(kVisibleRows)) return;
+    if (_count <= static_cast<size_t>(visible_rows())) return;
 
     M5.Display.fillRect(x, track_top, kScrollW, track_h, kColorFrame);
 
-    int thumb_h = static_cast<int>(static_cast<long>(track_h) * kVisibleRows / static_cast<long>(_count));
+    int thumb_h = static_cast<int>(static_cast<long>(track_h) * visible_rows() / static_cast<long>(_count));
     if (thumb_h < 20) thumb_h = 20;
 
     const int travel = track_h - thumb_h;
-    const int max_first = static_cast<int>(_count) - kVisibleRows;
+    const int max_first = static_cast<int>(_count) - visible_rows();
     const int thumb_y = track_top + (max_first > 0 ? travel * _first / max_first : 0);
 
     M5.Display.fillRect(x, thumb_y, kScrollW, thumb_h, kColorDim);
@@ -784,26 +810,44 @@ void ThreadsScreen::draw_footer()
 {
     // Вся полоса разом: подтверждение и ошибка лежат рядом, и чистить их по
     // отдельности значило бы затирать соседнюю строку чёрным прямоугольником.
-    M5.Display.fillRect(0, kFooterY, M5.Display.width(), ui::kHintY - 8 - kFooterY, TFT_BLACK);
+    ui::soft_clear(footer_y());
 
     if (_armed >= 0) {
         char text[160];
         snprintf(text, sizeof(text), "Удалить «%s»? Del — ещё раз, Esc — отмена", _armed_title);
         static char armed_buf[176];
-        ui::text(ui::fit_width(text, M5.Display.width() - 2 * kMargin, armed_buf, sizeof(armed_buf)), kMargin, kFooterY,
-            kColorBad);
+        ui::text(ui::fit_width(text, M5.Display.width() - 2 * kMargin, armed_buf, sizeof(armed_buf)), kMargin,
+            footer_y(), kColorBad);
     }
 
     if (_error[0] != '\0') {
         static char err_buf[176];
-        ui::text(ui::fit_width(_error, M5.Display.width() - 2 * kMargin, err_buf, sizeof(err_buf)), kMargin, kErrorY,
+        ui::text(ui::fit_width(_error, M5.Display.width() - 2 * kMargin, err_buf, sizeof(err_buf)), kMargin, error_y(),
             _notice_ok ? kColorDim : kColorBad);
     }
 }
 
 void ThreadsScreen::draw_hints()
 {
-    M5.Display.fillRect(0, ui::kHintY - 8, M5.Display.width(), 34, TFT_BLACK);
+    ui::soft_clear_hints();
+
+    // Кнопки вместо подсказки, когда A164 нет. В поиске нужны буквы, в списке —
+    // только кнопки: открыть, новый, удалить, поиск, назад.
+    if (_searching) {
+        const ui::SoftAction a[] = {ui::soft_action_special("Искать", keymap::Special::Enter),
+            ui::soft_action_special("Отмена", keymap::Special::Escape)};
+        if (!ui::soft_hints(a, 2)) return;
+    } else if (_from_search) {
+        const ui::SoftAction a[] = {ui::soft_action_special("Открыть", keymap::Special::Enter),
+            ui::soft_action_special("Назад", keymap::Special::Escape)};
+        if (!ui::soft_hints(a, 2, false)) return;
+    } else {
+        const ui::SoftAction a[] = {ui::soft_action_special("Открыть", keymap::Special::Enter),
+            ui::soft_action_ctrl("Новый", 'n'), ui::soft_action_char("Поиск", '/'),
+            ui::soft_action_special("Удалить", keymap::Special::Delete),
+            ui::soft_action_special("В чат", keymap::Special::Escape)};
+        if (!ui::soft_hints(a, 5, false)) return;
+    }
 
     if (_searching) {
         ui::text("Введите запрос · Enter — искать · Esc — отмена", kMargin, ui::kHintY, kColorFaint);

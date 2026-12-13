@@ -172,6 +172,13 @@ Kind parse(const char* line, size_t len, const char** out_text, size_t* out_len)
     // человека у платы — то есть не была бы повторяемой. Разбор — в parse_key.
     if (starts_with_ci(s, n, "key") && (n == 3 || is_space(s[3]))) return Kind::Key;
 
+    // `soft …` — экранная клавиатура (v2.0.0). `ui::` не собирается в env:native,
+    // поэтому без команды панель проверялась бы только пальцем у экрана.
+    if (starts_with_ci(s, n, "soft") && (n == 4 || is_space(s[4]))) {
+        if (!parse_soft(s, n).valid) return Kind::Help;
+        return Kind::Soft;
+    }
+
     // `stt`, `stt end` — запись голосом без клавиатуры (v2.0.0). Нужны тому же
     // классу приёмки, что `ask`: у Ctrl+E нет способа нажатия из скрипта, а
     // распознавание проверяется именно полным кругом «сказал — текст в поле».
@@ -293,6 +300,7 @@ const char* help_text()
            "\"say\" — озвучить последний ответ, \"say <текст>\" — озвучить текст; "
            "\"voice\" — что настроено для голоса; "
            "\"key <клавиша>\" — синтетическое нажатие: key ctrl+e, key ctrl+p, key esc; "
+           "\"soft …\" — экранная клавиатура: soft, soft full, soft press <подпись>; "
            "\"help\" — эта подсказка";
 }
 
@@ -668,6 +676,178 @@ KeyArgs parse_key(const char* line, size_t len)
 
     args.valid = true;
     return args;
+}
+
+SoftArgs parse_soft(const char* line, size_t len)
+{
+    SoftArgs args;
+    if (line == nullptr || len < 4) return args;
+    if (!starts_with_ci(line, len, "soft")) return args;
+    if (len > 4 && !is_space(line[4])) return args;
+
+    size_t i = 4;
+    while (i < len && is_space(line[i]))
+        ++i;
+    if (i >= len) {
+        args.valid = true;
+        args.step = SoftArgs::Step::State;
+        return args;
+    }
+
+    // Подкоманда — отдельное слово, дальше аргументы.
+    size_t cmd_begin = i;
+    while (i < len && !is_space(line[i]))
+        ++i;
+    const size_t cmd_len = i - cmd_begin;
+    const char* cmd = line + cmd_begin;
+
+    if (word_is(cmd, cmd_len, "bar")) {
+        args.valid = true;
+        args.step = SoftArgs::Step::Bar;
+        return args;
+    }
+    if (word_is(cmd, cmd_len, "full")) {
+        args.valid = true;
+        args.step = SoftArgs::Step::Full;
+        return args;
+    }
+
+    if (word_is(cmd, cmd_len, "ui")) {
+        // Подмена наличия A164. Без неё панель на столе не проверить: плата с
+        // клавиатурой по замыслу её не показывает, а откручивать клавиатуру
+        // ради приёмки — не прогон, который можно повторить.
+        while (i < len && is_space(line[i]))
+            ++i;
+        if (i >= len) return args;
+        const char* mode = line + i;
+        const size_t mode_len = len - i;
+        if (word_is(mode, mode_len, "on"))
+            args.step = SoftArgs::Step::UiOn;
+        else if (word_is(mode, mode_len, "off"))
+            args.step = SoftArgs::Step::UiOff;
+        else if (word_is(mode, mode_len, "auto"))
+            args.step = SoftArgs::Step::UiAuto;
+        else
+            return args;
+        args.valid = true;
+        return args;
+    }
+
+    if (word_is(cmd, cmd_len, "tap")) {
+        // Два числа: без второго тап не тап. Отрицательные не принимаем —
+        // промах «мимо экрана» проверяется и координатой за нижней границей.
+        int values[2] = {0, 0};
+        for (int k = 0; k < 2; ++k) {
+            while (i < len && is_space(line[i]))
+                ++i;
+            if (i >= len) return args;
+            int value = 0;
+            size_t digits = 0;
+            while (i < len && line[i] >= '0' && line[i] <= '9') {
+                value = value * 10 + (line[i] - '0');
+                if (value > 10000) return args;
+                ++i;
+                ++digits;
+            }
+            if (digits == 0) return args;
+            values[k] = value;
+        }
+        args.valid = true;
+        args.step = SoftArgs::Step::Tap;
+        args.x = values[0];
+        args.y = values[1];
+        return args;
+    }
+
+    if (word_is(cmd, cmd_len, "press")) {
+        while (i < len && is_space(line[i]))
+            ++i;
+        if (i >= len) return args;
+        args.valid = true;
+        args.step = SoftArgs::Step::Press;
+        args.label = line + i;
+        args.label_len = len - i;
+        return args;
+    }
+
+    if (word_is(cmd, cmd_len, "action")) {
+        while (i < len && is_space(line[i]))
+            ++i;
+        if (i >= len) return args;
+        int value = 0;
+        size_t digits = 0;
+        while (i < len && line[i] >= '0' && line[i] <= '9') {
+            value = value * 10 + (line[i] - '0');
+            if (value > 32) return args;
+            ++i;
+            ++digits;
+        }
+        if (digits == 0) return args;
+        // Остаток строки — ошибка: «soft action 1 два» не должен нажать первую.
+        while (i < len && is_space(line[i]))
+            ++i;
+        if (i < len) return args;
+        args.valid = true;
+        args.step = SoftArgs::Step::Action;
+        args.index = value;
+        return args;
+    }
+
+    if (word_is(cmd, cmd_len, "mode")) {
+        // Переключатель — не клавиша раскладки, и `soft press` его не найдёт.
+        // Проверять его надо отдельно: именно он переводит полосу в буквы, и
+        // без него человек без A164 остался бы с одними кнопками.
+        while (i < len && is_space(line[i]))
+            ++i;
+        if (i < len) return args;
+        args.valid = true;
+        args.step = SoftArgs::Step::Mode;
+        return args;
+    }
+
+    if (word_is(cmd, cmd_len, "pixels")) {
+        // Пиксели — единственный способ проверить «панель нарисована» скриптом:
+        // `ui::` не собирается в env:native, а глаза у экрана — не прогон.
+        while (i < len && is_space(line[i]))
+            ++i;
+        if (i < len) return args;
+        args.valid = true;
+        args.step = SoftArgs::Step::Pixels;
+        return args;
+    }
+
+    if (word_is(cmd, cmd_len, "arrow")) {
+        while (i < len && is_space(line[i]))
+            ++i;
+        if (i >= len) return args;
+        const char* name = line + i;
+        const size_t n = len - i;
+        if (word_is(name, n, "left"))
+            args.arrow = 0;
+        else if (word_is(name, n, "up"))
+            args.arrow = 1;
+        else if (word_is(name, n, "down"))
+            args.arrow = 2;
+        else if (word_is(name, n, "right"))
+            args.arrow = 3;
+        else
+            return args;
+        args.valid = true;
+        args.step = SoftArgs::Step::Arrow;
+        return args;
+    }
+
+    return args;
+}
+
+const char* soft_help_text()
+{
+    return "Serial: \"soft\" — режим и язык экранной клавиатуры; \"soft ui on|off|auto\" — включить панель, "
+           "как будто A164 нет; \"soft full\" — развернуть буквы, "
+           "\"soft bar\" — свернуть в полосу; \"soft press <подпись>\" — нажать клавишу с такой подписью; "
+           "\"soft tap <x> <y>\" — тап по координатам; \"soft action <n>\" — n-я кнопка полосы (с нуля); "
+           "\"soft arrow left|up|down|right\" — стрелка полосы; \"soft pixels\" — непустые пиксели "
+           "в области панели";
 }
 
 const char* key_help_text()

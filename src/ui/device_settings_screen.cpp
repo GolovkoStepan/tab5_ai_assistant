@@ -14,6 +14,7 @@
 #include <string.h>
 
 #include "ui/draw.h"
+#include "ui/softkeyboard.h"
 #include "ui/tray.h"
 
 namespace ui {
@@ -157,6 +158,11 @@ bool DeviceSettingsScreen::onKey(const hw::KeyEvent& ev)
 
     default: return false;
     }
+}
+
+void DeviceSettingsScreen::force_redraw()
+{
+    _redraw_all = true;
 }
 
 bool DeviceSettingsScreen::onTouch(int x, int y)
@@ -458,7 +464,7 @@ void DeviceSettingsScreen::draw_row(Row r)
 
 void DeviceSettingsScreen::draw_error()
 {
-    M5.Display.fillRect(0, kErrorY, M5.Display.width(), ui::kHintY - 8 - kErrorY, TFT_BLACK);
+    ui::soft_clear(kErrorY);
     if (_error[0] == '\0') return;
 
     ui::text(ui::fit_width(_error, M5.Display.width() - 2 * kMargin, g_value, sizeof(g_value)), kMargin, kErrorY,
@@ -467,7 +473,14 @@ void DeviceSettingsScreen::draw_error()
 
 void DeviceSettingsScreen::draw_hints()
 {
-    M5.Display.fillRect(0, ui::kHintY - 8, M5.Display.width(), 34, TFT_BLACK);
+    ui::soft_clear_hints();
+    // Кнопки вместо подсказки, когда A164 нет: сохранить и выйти иначе нечем.
+    //
+    // Букв здесь не бывает: все значения меняются стрелками, и развёрнутая
+    // панель только накрыла бы полосу сообщений под формой.
+    const ui::SoftAction a[] = {
+        ui::soft_action_ctrl("Сохранить", 's'), ui::soft_action_special("Назад", keymap::Special::Escape)};
+    if (!ui::soft_hints(a, 2, false)) return;
     ui::text("↑↓ — выбор · ←→ — изменить · Ctrl+S — сохранить · Esc — выход", kMargin, ui::kHintY, kColorFaint);
 }
 

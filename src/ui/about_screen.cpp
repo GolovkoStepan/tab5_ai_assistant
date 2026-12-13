@@ -20,6 +20,7 @@
 #include <string.h>
 
 #include "ui/draw.h"
+#include "ui/softkeyboard.h"
 #include "ui/tray.h"
 
 namespace ui {
@@ -155,6 +156,12 @@ bool AboutScreen::onKey(const hw::KeyEvent& ev)
     return ev.type == hw::KeyEvent::Type::Special && ev.special == keymap::Special::Escape;
 }
 
+void AboutScreen::force_redraw()
+{
+    _drawn_valid = false;
+    _redraw_all = true;
+}
+
 bool AboutScreen::onTouch(int x, int y)
 {
     // Полоса подсказки работает как «назад»: экран не имеет кнопок, а палец
@@ -174,7 +181,10 @@ void AboutScreen::draw()
 
         const int right = ui::tray_left_edge(M5.Display.width());
         M5.Display.drawFastHLine(kMargin, divider_y(), right - kMargin - kValuePad, kColorFrame);
-        ui::text("Esc — назад · Ctrl+M — меню команд", kMargin, ui::kHintY, kColorFaint);
+        const ui::SoftAction a[] = {
+            ui::soft_action_special("Назад", keymap::Special::Escape), ui::soft_action_ctrl("Меню", 'm')};
+        if (ui::soft_hints(a, 2, false))
+            ui::text("Esc — назад · Ctrl+M — меню команд", kMargin, ui::kHintY, kColorFaint);
 
         for (int i = 0; i < kRowCount; ++i)
             draw_row(i, _info);

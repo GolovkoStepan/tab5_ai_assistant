@@ -43,6 +43,7 @@
 #include "ui/help_screen.h"
 #include "ui/notes_screen.h"
 #include "ui/ota_screen.h"
+#include "ui/softkeyboard.h"
 #include "ui/splash.h"
 #include "ui/threads_screen.h"
 #include "ui/tray.h"
@@ -87,6 +88,33 @@ hw::OtaUpdater g_ota_updater;
 /// трогает I2C и матрицу — плата остаётся без человека у клавиатуры.
 hw::KeyEvent g_synth_key;
 bool g_synth_key_pending = false;
+
+/// Событие от экранной клавиатуры, ждущее разбора.
+///
+/// Отдельный слот, а не прямой вызов: разбор клавиши (глобальные команды,
+/// ветки экранов) живёт в одном месте цикла, и второй его экземпляр разошёлся бы
+/// с первым при первой правке. Тап по клавише кладёт событие сюда, а цикл
+/// разбирает его на следующем кадре — это 10 мс, глазом не видно.
+///
+/// Синтетическая клавиша из Serial (`key ctrl+e`) идёт своим слотом: обе
+/// очереди — по одному событию, и смешивать их незачем.
+hw::KeyEvent g_soft_key;
+bool g_soft_key_pending = false;
+
+/// Режим экранной клавиатуры в прошлом кадре.
+///
+/// Смена режима (полоса ↔ клавиши) меняет высоту рабочей области, и экран
+/// обязан перерисоваться: иначе лента чата осталась бы посчитанной под прежнюю
+/// высоту, а полоса от панели — висеть поверх новой.
+ui::SoftMode g_soft_mode_drawn = ui::SoftMode::Hidden;
+
+/// Подтверждение, что событие от экранной панели разобрано экраном.
+///
+/// `soft press` по Serial отдаёт событие в очередь, а разбирается она на
+/// следующем кадре. Без этой пометки отчёт команды печатал бы состояние «до»
+/// нажатия — то есть проверка «нажал „Ст“ — в поле появилось» лгала бы сама
+/// себе.
+bool g_soft_key_report = false;
 
 /// Приём файла на карту по Serial (`put`). Нужен приёмке OTA: карта внутри
 /// устройства, и положить на неё образ иначе нечем.
@@ -630,8 +658,19 @@ void drawAll()
     drawTargets();
     drawTouchText();
 
-    drawText("Ctrl+Space — раскладка · Ctrl+L — сброс покрытия · Ctrl+D — чат · Ctrl+M — меню", kMargin, kHintY - 16,
-        TFT_DARKGRAY);
+    // Без A164 уйти с диагностики нечем: её подсказка обещает Ctrl+D и Ctrl+M,
+    // а пальцем их не нажать. Поэтому здесь та же полоса, что и на остальных
+    // экранах, с двумя действиями — в чат и в меню. С клавиатурой A164 панель
+    // скрыта (`soft_ui_enabled`), и подсказка печатается как раньше.
+    //
+    // Кнопки раскладки нет намеренно: печатать здесь нечего, а событие
+    // `LayoutToggle` от кнопки не меняет язык самой панели — main прочитал бы
+    // прежний и вернул его же, то есть кнопка была бы пустой.
+    const ui::SoftAction a[] = {ui::soft_action_ctrl("Чат", 'd'), ui::soft_action_ctrl("Меню", 'm')};
+    if (ui::soft_hints(a, 2, false)) {
+        drawText("Ctrl+Space — раскладка · Ctrl+L — сброс покрытия · Ctrl+D — чат · Ctrl+M — меню", kMargin,
+            kHintY - 16, TFT_DARKGRAY);
+    }
 
     // Трей и здесь: экран диагностики — тоже экран устройства, а заряд и сеть
     // нужны на нём не меньше. Тестовая строка кириллицы кончается на 948 px,
@@ -668,6 +707,83 @@ void load_releases();
 /// выход с экрана «Параметры» без сохранения зовёт её же, чтобы вернуть
 /// яркость и раскладку к тому, что лежит в файле.
 void apply_device_settings();
+
+/// Перерисовать текущий экран целиком.
+///
+/// Нужно, когда меняется высота рабочей области (развернули или свернули
+/// клавиши): экран об этом не знает, и его частичная перерисовка стёрла бы
+/// только свои области, а полоса от панели осталась бы висеть.
+void force_redraw_screen()
+{
+    switch (g_screen) {
+    case Screen::Chat: g_chat_screen.force_redraw(); break;
+    case Screen::Wifi: g_wifi_screen.force_redraw(); break;
+    case Screen::ApiSettings: g_api_screen.force_redraw(); break;
+    case Screen::DeviceSettings: g_device_screen.force_redraw(); break;
+    case Screen::Threads: g_threads_screen.force_redraw(); break;
+    case Screen::Notes: g_notes_screen.force_redraw(); break;
+    case Screen::About: g_about_screen.force_redraw(); break;
+    case Screen::Help: g_help_screen.force_redraw(); break;
+    case Screen::Ota: g_ota_screen.invalidate(); break;
+    // У диагностики нет ни полей ввода, ни кнопок: панели там не бывает.
+    case Screen::Diagnostic: drawAll(); break;
+    }
+}
+
+/// Что сейчас с панелью — одной строкой в Serial (команда `soft`).
+///
+/// Печатает и набранное в поле вопроса: без A164 «нажал клавишу — буква в
+/// поле» иначе проверяется только глазами у экрана.
+void report_soft_state()
+{
+    ui::SoftKeyboard& k = ui::soft_keyboard();
+    Serial.printf("Serial: панель %s, язык %s, слой %s, кнопок %u",
+        k.mode() == ui::SoftMode::Full ? "буквы" : (k.mode() == ui::SoftMode::Bar ? "полоса" : "нет"),
+        k.layout() == keymap::Layout::Russian ? "ЙЦУКЕН" : "латиница",
+        k.layer() == softkey::Layer::Symbols ? "знаки" : "буквы", static_cast<unsigned>(k.action_count()));
+    if (k.visible()) Serial.printf(", верх %d", k.top(M5.Display.height()));
+    if (g_screen == Screen::Chat) {
+        Serial.printf(
+            ", ввод «%s» (%u байт)", g_chat_screen.input_text(), static_cast<unsigned>(g_chat_screen.input_length()));
+    }
+    Serial.println();
+}
+
+/// Конец кадра: панель экранной клавиатуры и пауза.
+///
+/// Панель рисуется ПОСЛЕ экрана, а не до: экран при полной перерисовке заливает
+/// свою область и стирает её. Порядок «сначала экран, потом панель» — то же
+/// правило, что и у трея.
+void draw_soft_panel()
+{
+    ui::SoftKeyboard& k = ui::soft_keyboard();
+    const ui::SoftMode mode = k.mode();
+
+    if (mode != g_soft_mode_drawn) {
+        const ui::SoftMode prev = g_soft_mode_drawn;
+        g_soft_mode_drawn = mode;
+        k.invalidate();
+
+        // Полоса и «панели нет» высоту рабочей области не меняют: экран
+        // перерисовывать незачем, достаточно нарисовать или стереть полосу.
+        const bool height_changed = (prev == ui::SoftMode::Full) != (mode == ui::SoftMode::Full);
+        if (!height_changed) return;
+
+        // Высота изменилась — экран посчитан под прежнюю. Сначала стираем
+        // область клавиш сами: экран заливает только свои области, а хвост
+        // панели под новой границей остался бы висеть.
+        if (prev == ui::SoftMode::Full) {
+            M5.Display.fillRect(0, M5.Display.height() - ui::SoftKeyboard::kHeight, M5.Display.width(),
+                ui::SoftKeyboard::kHeight, TFT_BLACK);
+        }
+        force_redraw_screen();
+        // Экран перерисуется в следующем кадре — значит и панель надо нарисовать
+        // после него, а не поверх старого кадра сейчас.
+        return;
+    }
+
+    if (k.take_dirty()) k.draw(M5.Display.height());
+}
 
 /// Переключить экран. Сначала выгружаем текущий, потом входим в новый: у
 /// каждого экрана есть onExit, и пропустить его значит оставить недописанное
@@ -708,6 +824,19 @@ void switch_screen(Screen next)
     }
 
     g_screen = next;
+
+    // Панель ввода возвращается к полосе: буквы нужны только тем экранам,
+    // которые сами попросят их при входе в режим правки. Иначе развёрнутые в
+    // архиве клавиши остались бы висеть поверх меню.
+    //
+    // Кнопки прежнего экрана снимаются: они отдают ЕГО события, и оставленная
+    // «Сохранить» из параметров сохранила бы чужие настройки с нового экрана.
+    ui::soft_keyboard().set_actions(nullptr, 0);
+    ui::soft_keyboard().set_status(nullptr);
+    // Полоса нужна и диагностике: без A164 её подсказка «Ctrl+D — чат,
+    // Ctrl+M — меню» пальцем не выполняется, и с экрана было бы не уйти.
+    // С A164 `show_bar()` ничего не делает — панель не включается.
+    ui::soft_keyboard().show_bar();
 
     switch (g_screen) {
     case Screen::Chat: g_chat_screen.onEnter(); break;
@@ -1124,7 +1253,9 @@ ui::AboutScreen::Info build_about_info()
     if (g_kbd_ok) {
         snprintf(info.keyboard, sizeof(info.keyboard), "A164, прошивка v%u", static_cast<unsigned>(g_kbd_version));
     } else {
-        snprintf(info.keyboard, sizeof(info.keyboard), "%s", "не найдена");
+        // Не «не найдена»: без A164 устройство работает, и человек должен
+        // узнать отсюда, чем набирать, а не искать причину в поломке.
+        snprintf(info.keyboard, sizeof(info.keyboard), "%s", "A164 нет, экранная (низ экрана)");
     }
 
     if (g_wifi.connected()) {
@@ -1917,7 +2048,17 @@ void setup()
         logLine("Клавиатура: НЕ отвечает на адресе 0x%02X", cfg::kKeyboardAddr);
     }
 
-    ui::splash_step(ui::SplashStep::Keyboard, g_kbd_ok ? "A164" : "не найдена");
+    // «Нет» вместо «не найдена»: A164 снимают штатно, и слово «не найдена»
+    // звучит как поломка. Человек должен понять, что набирать можно и так, —
+    // это и написано в строке ниже.
+    ui::splash_step(ui::SplashStep::Keyboard, g_kbd_ok ? "A164" : "нет, экранная");
+
+    // Экранная клавиатура: без A164 она обязательна — иначе не набрать ни
+    // вопроса, ни пароля, ни ключа. С клавиатурой панель не показывается
+    // вовсе: под рукой настоящие клавиши, и лишняя полоса только отнимала бы
+    // место. Решение принимается здесь один раз, по факту ответа драйвера.
+    ui::soft_ui_set_keyboard_present(g_kbd_ok);
+    logLine("Ввод: %s", g_kbd_ok ? "клавиатура A164" : "экранная клавиатура (A164 не найдена)");
 
     // Настройки, которые видны сразу: яркость и раскладка. Читались они и
     // раньше, но не применялись — config.json существовал, а экран и
@@ -2434,6 +2575,140 @@ void poll_serial_command()
                     g_synth_key_pending = true;
                     break;
                 }
+                case serialcmd::Kind::Soft: {
+                    // Экранная клавиатура: состояние, режим и нажатия.
+                    // `ui::` не собирается в env:native, поэтому единственный
+                    // способ проверить панель скриптом — эта ветвь. Все
+                    // подкоманды, кроме `soft` и режимов, идут через настоящий
+                    // `onTouch` с центром клавиши: проверяется попадание
+                    // пальцем, а не копия правил.
+                    const serialcmd::SoftArgs a = serialcmd::parse_soft(line, len);
+                    if (!a.valid) {
+                        Serial.println(serialcmd::soft_help_text());
+                        break;
+                    }
+                    ui::SoftKeyboard& k = ui::soft_keyboard();
+                    const int h = M5.Display.height();
+                    const auto report = []() { report_soft_state(); };
+
+                    if (a.step == serialcmd::SoftArgs::Step::State) {
+                        report();
+                        break;
+                    }
+                    if (a.step == serialcmd::SoftArgs::Step::UiOn || a.step == serialcmd::SoftArgs::Step::UiOff ||
+                        a.step == serialcmd::SoftArgs::Step::UiAuto) {
+                        // Подмена наличия A164: включить панель на столе, где
+                        // клавиатура стоит. Настоящее состояние помнит
+                        // g_kbd_ok, поэтому `auto` возвращает его честно.
+                        const bool present = a.step == serialcmd::SoftArgs::Step::UiOn
+                                                 ? false
+                                                 : (a.step == serialcmd::SoftArgs::Step::UiOff ? true : g_kbd_ok);
+                        ui::soft_ui_set_keyboard_present(present);
+                        // Экран посчитан под прежнюю высоту: сначала даём панели
+                        // встать, потом перерисовываем его целиком.
+                        g_soft_mode_drawn = ui::SoftMode::Hidden;
+                        force_redraw_screen();
+                        draw_soft_panel();
+                        Serial.printf("Serial: панель %s (A164 %s)\n", ui::soft_ui_enabled() ? "включена" : "выключена",
+                            present ? "есть" : "нет");
+                        report();
+                        break;
+                    }
+                    if (a.step == serialcmd::SoftArgs::Step::Pixels) {
+                        // Считаем непустые пиксели в области панели: так
+                        // проверяется, что она НАРИСОВАНА, а не только что
+                        // реагирует на нажатия. Читаем полосами по строке:
+                        // readRect на весь экран занял бы 1.8 МБ.
+                        const int hpx = M5.Display.height();
+                        const int top_y = k.top(hpx);
+                        const int hgt = k.visible() ? (k.mode() == ui::SoftMode::Full ? ui::SoftKeyboard::kHeight
+                                                                                      : ui::SoftKeyboard::kBarH)
+                                                    : 0;
+                        int nonblack = 0;
+                        if (hgt > 0) {
+                            static uint16_t row_buf[1280];
+                            for (int y = top_y; y < top_y + hgt && y < hpx; ++y) {
+                                M5.Display.readRect(0, y, M5.Display.width(), 1, row_buf);
+                                for (int x = 0; x < M5.Display.width(); ++x) {
+                                    if (row_buf[x] != 0) ++nonblack;
+                                }
+                            }
+                        }
+                        Serial.printf("Serial: пикселей панели %d из %d (верх %d, высота %d)\n", nonblack,
+                            M5.Display.width() * hgt, top_y, hgt);
+                        break;
+                    }
+
+                    if (a.step == serialcmd::SoftArgs::Step::Mode) {
+                        int tx = 0, ty = 0;
+                        if (!k.mode_center(h, tx, ty)) {
+                            Serial.println(
+                                "Serial: переключателя режима нет (панель скрыта или экран только для чтения)");
+                            break;
+                        }
+                        hw::KeyEvent kev;
+                        const ui::TouchResult r = k.onTouch(tx, ty, h, kev);
+                        Serial.printf("Serial: переключатель (%d, %d) — %s\n", tx, ty,
+                            k.mode() == ui::SoftMode::Full ? "буквы" : "полоса");
+                        (void)r;
+                        draw_soft_panel();
+                        report();
+                        break;
+                    }
+
+                    if (a.step == serialcmd::SoftArgs::Step::Bar) {
+                        k.show_bar();
+                        draw_soft_panel();
+                        report();
+                        break;
+                    }
+                    if (a.step == serialcmd::SoftArgs::Step::Full) {
+                        k.show_full();
+                        draw_soft_panel();
+                        report();
+                        break;
+                    }
+
+                    // Дальше — нажатия. Общий путь: точка → onTouch → очередь
+                    // событий, то есть ровно то, что делает палец.
+                    int tx = 0;
+                    int ty = 0;
+                    bool found = false;
+                    if (a.step == serialcmd::SoftArgs::Step::Tap) {
+                        tx = a.x;
+                        ty = a.y;
+                        found = true;
+                    } else if (a.step == serialcmd::SoftArgs::Step::Press) {
+                        char label[32];
+                        const size_t n = a.label_len < sizeof(label) - 1 ? a.label_len : sizeof(label) - 1;
+                        memcpy(label, a.label, n);
+                        label[n] = '\0';
+                        found = k.key_center(label, h, tx, ty);
+                        if (!found) Serial.printf("Serial: клавиши «%s» на панели нет\n", label);
+                    } else if (a.step == serialcmd::SoftArgs::Step::Action) {
+                        found = k.action_center(static_cast<uint8_t>(a.index), h, tx, ty);
+                        if (!found)
+                            Serial.printf(
+                                "Serial: кнопки %d нет — их %u\n", a.index, static_cast<unsigned>(k.action_count()));
+                    } else if (a.step == serialcmd::SoftArgs::Step::Arrow) {
+                        found = k.arrow_center(static_cast<uint8_t>(a.arrow), h, tx, ty);
+                    }
+                    if (!found) break;
+
+                    hw::KeyEvent kev;
+                    const ui::TouchResult r = k.onTouch(tx, ty, h, kev);
+                    if (r == ui::TouchResult::Event) {
+                        g_soft_key = kev;
+                        g_soft_key_pending = true;
+                        g_soft_key_report = true;
+                        Serial.printf("Serial: панель нажата (%d, %d) — событие отдано\n", tx, ty);
+                    } else {
+                        Serial.printf("Serial: панель нажата (%d, %d) — %s\n", tx, ty,
+                            r == ui::TouchResult::Consumed ? "поглощено" : "мимо панели");
+                    }
+                    draw_soft_panel();
+                    break;
+                }
                 case serialcmd::Kind::Battery: {
                     // Подмена процента заряда: проверка порогов разряда и
                     // правила отказа от записи без часов разрядки АКБ.
@@ -2670,9 +2945,18 @@ void loop()
     // Serial (`key …`). Обе ветки идут в одну и ту же маршрутизацию ниже:
     // синтетическая клавиша проверяет настоящий `onKey`, а не его копию.
     while (true) {
+        bool ev_from_soft = false;
         if (g_synth_key_pending) {
             g_synth_key_pending = false;
             ev = g_synth_key;
+        } else if (g_soft_key_pending) {
+            // Экранная клавиатура: событие собрано тапом и разбирается тем же
+            // кодом, что и настоящая клавиша. Иначе экранные кнопки
+            // «Сохранить»/«Голос» пришлось бы обрабатывать отдельной ветвью, и
+            // она разошлась бы с клавиатурной при первой правке.
+            g_soft_key_pending = false;
+            ev = g_soft_key;
+            ev_from_soft = true;
         } else if (!g_keyboard.poll(ev)) {
             break;
         }
@@ -2688,7 +2972,16 @@ void loop()
         // латиница, хотя выбор пользователя должен жить дольше сеанса.
         if (ev.special == keymap::Special::LayoutToggle) {
             char err[96];
+            // Язык клавиш — общий для A164 и экранной панели. Экранная
+            // переключила язык у себя внутри onTouch и прислала это событие;
+            // драйвер A164 при этом не трогался, поэтому раскладку берём у неё,
+            // а не у `g_keyboard` (там осталась прежняя).
+            if (ev_from_soft) g_keyboard.setLayout(ui::soft_keyboard().layout());
             const bool russian = g_keyboard.layout() == keymap::Layout::Russian;
+            // У экранной панели язык мог остаться прежним (событие пришло от
+            // A164) — подтягиваем его тоже, иначе следующие буквы были бы из
+            // чужой раскладки.
+            ui::soft_keyboard().set_layout(g_keyboard.layout());
             g_settings.set_layout_russian(russian, err, sizeof(err));
 
             // Экран параметров держит черновик: без синхронизации Ctrl+S
@@ -2909,6 +3202,13 @@ void loop()
         last_changed = true;
     }
 
+    // Отчёт для `soft press`/`soft action` по Serial: событие разобрано выше,
+    // и только теперь в поле ввода настоящий результат нажатия.
+    if (g_soft_key_report) {
+        g_soft_key_report = false;
+        report_soft_state();
+    }
+
     // --- Периодика экранов ---------------------------------------------------
     // tick() вызывается на любом экране: автоподключение к сохранённой сети
     // начинается ещё в setup(), а запрос к модели не должен замирать при
@@ -2938,8 +3238,28 @@ void loop()
     }
     if (td.wasReleased() && swallow_release) {
         swallow_release = false;
+        draw_soft_panel();
         delay(10);
         return;
+    }
+
+    // --- Тап по экранной клавиатуре ------------------------------------------
+    // Проверяется ДО трея и ДО экранов: панель лежит поверх рабочей области, и
+    // тап по ней экран обрабатывать не должен. Событие, если оно есть, кладётся
+    // в очередь — его разберёт тот же код цикла, что и настоящую клавишу.
+    if (td.wasReleased() && ui::soft_keyboard().visible()) {
+        hw::KeyEvent kev;
+        const ui::TouchResult r = ui::soft_keyboard().onTouch(td.x, td.y, M5.Display.height(), kev);
+        if (r == ui::TouchResult::Event) {
+            g_soft_key = kev;
+            g_soft_key_pending = true;
+            mark_activity_from_key();
+        }
+        if (r != ui::TouchResult::None) {
+            draw_soft_panel();
+            delay(10);
+            return;
+        }
     }
 
     // --- Тап по трею ---------------------------------------------------------
@@ -2961,6 +3281,7 @@ void loop()
             } else {
                 switch_screen(g_screen == Screen::Wifi ? Screen::Chat : Screen::Wifi);
             }
+            draw_soft_panel();
             delay(10);
             return;
         }
@@ -2971,6 +3292,7 @@ void loop()
             } else {
                 switch_screen(g_screen == Screen::Diagnostic ? Screen::Chat : Screen::Diagnostic);
             }
+            draw_soft_panel();
             delay(10);
             return;
         }
@@ -2980,6 +3302,7 @@ void loop()
         if (td.wasReleased()) g_chat_screen.onTouch(td.x, td.y);
         if (g_chat_screen.dirty()) g_chat_screen.draw();
 
+        draw_soft_panel();
         delay(10);
         return;
     }
@@ -2987,6 +3310,7 @@ void loop()
     if (g_screen == Screen::Wifi) {
         if (td.wasReleased()) g_wifi_screen.onTouch(td.x, td.y);
         if (g_wifi_screen.dirty()) g_wifi_screen.draw();
+        draw_soft_panel();
         delay(10);
         return;
     }
@@ -2994,6 +3318,7 @@ void loop()
     if (g_screen == Screen::ApiSettings) {
         if (td.wasReleased()) g_api_screen.onTouch(td.x, td.y);
         if (g_api_screen.dirty()) g_api_screen.draw();
+        draw_soft_panel();
         delay(10);
         return;
     }
@@ -3002,6 +3327,7 @@ void loop()
         if (td.wasReleased()) g_device_screen.onTouch(td.x, td.y);
         if (g_device_screen.take_applied()) apply_device_settings();
         if (g_device_screen.dirty()) g_device_screen.draw();
+        draw_soft_panel();
         delay(10);
         return;
     }
@@ -3011,6 +3337,7 @@ void loop()
         if (td.wasReleased()) g_threads_screen.onTouch(td.x, td.y);
         open_thread_from_list();
         if (g_threads_screen.dirty()) g_threads_screen.draw();
+        draw_soft_panel();
         delay(10);
         return;
     }
@@ -3019,6 +3346,7 @@ void loop()
         g_notes_screen.tick();
         if (td.wasReleased()) g_notes_screen.onTouch(td.x, td.y);
         if (g_notes_screen.dirty()) g_notes_screen.draw();
+        draw_soft_panel();
         delay(10);
         return;
     }
@@ -3031,6 +3359,7 @@ void loop()
         if (td.wasReleased() && g_about_screen.onTouch(td.x, td.y)) switch_screen(g_about_return);
         if (g_about_screen.dirty()) g_about_screen.draw();
 
+        draw_soft_panel();
         delay(10);
         return;
     }
@@ -3049,6 +3378,7 @@ void loop()
             load_releases();
         }
 
+        draw_soft_panel();
         delay(10);
         return;
     }
@@ -3082,11 +3412,13 @@ void loop()
                 break;
             case ui::HelpScreen::Target::None: break;
             }
+            draw_soft_panel();
             delay(10);
             return;
         }
 
         if (g_help_screen.dirty()) g_help_screen.draw();
+        draw_soft_panel();
         delay(10);
         return;
     }
@@ -3118,4 +3450,5 @@ void loop()
     }
 
     delay(10);
+    draw_soft_panel();
 }

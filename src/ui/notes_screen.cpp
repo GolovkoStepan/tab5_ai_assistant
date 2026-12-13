@@ -21,6 +21,7 @@
 #include "app_config.h"
 #include "hw/clock.h"
 #include "ui/draw.h"
+#include "ui/softkeyboard.h"
 #include "ui/tray.h"
 #include "util/list_page.h"
 #include "util/text_layout.h"
@@ -32,26 +33,49 @@ namespace {
 constexpr int kMargin = 16;
 constexpr int kHeaderY = 10;
 
+/// Нижние границы без экранной клавиатуры.
+///
+/// Полоса состояния начинается ровно там, где кончается список (76 + 15·34 =
+/// 586): оставлять между ними зазор нельзя — он не попадает ни в одну область
+/// очистки, и в нём оставалась бы полоска прежнего экрана.
+constexpr int kRowsYFull = 586;
+constexpr int kStatusYFull = 586;
+constexpr int kErrorYFull = 622;
+
 /// Список: строки по 34 px, как в списке тредов.
 constexpr int kListY = 76;
 constexpr int kRowH = 34;
-constexpr int kVisibleRows = 15;
 
 /// Текст документа: строки по 22 px, как в ленте чата.
 constexpr int kTextY = 52;
 constexpr int kLineH = 22;
 
-/// Нижняя граница текста: 52 + 24·22 = 580.
+/// Нижние границы с учётом полной экранной клавиатуры.
 ///
-/// Полоса состояния начинается ровно там, где кончается список (76 + 15·34 =
-/// 586): оставлять между ними зазор нельзя — он не попадает ни в одну область
-/// очистки, и в нём оставалась бы полоска прежнего экрана.
-constexpr int kRowsY = 586;
-constexpr int kStatusY = 586;
-constexpr int kErrorY = 622;
+/// Без A164 буквы занимают нижние 198 px. Поле ввода и статус поднимаются на
+/// них — иначе панель накрыла бы и строку «строка 3, столбец 5», и полосу
+/// ошибки, то есть человек не увидел бы, сохранилось ли.
+int status_y()
+{
+    return kStatusYFull + ui::soft_shift();
+}
+int error_y()
+{
+    return kErrorYFull + ui::soft_shift();
+}
+
+/// Сколько строк списка видно. Считается до полосы состояния: без A164 человек
+/// может развернуть клавиши и в списке, и строки под ними были бы накрыты.
+int list_rows()
+{
+    return (status_y() - kListY) / kRowH;
+}
 
 /// Сколько строк текста видно: между полями заголовка и нижней полосой.
-constexpr int kTextRows = (kRowsY - kTextY) / kLineH;
+int text_rows()
+{
+    return (kRowsYFull + ui::soft_shift() - kTextY) / kLineH;
+}
 
 /// Ширина полосы прокрутки списка.
 constexpr int kScrollW = 6;
@@ -170,7 +194,7 @@ void NotesScreen::init(hw::DocStore& docs, hw::SettingsStore& settings)
 
 void NotesScreen::onEnter()
 {
-    _mode = Mode::List;
+    set_mode(Mode::List);
     _confirm = ConfirmKind::None;
     _selected = 0;
     _first = 0;
@@ -200,7 +224,27 @@ void NotesScreen::onExit()
     // страховка на случай, если экран переключат в обход (новый код в main).
     _dirty = false;
     _confirm = ConfirmKind::None;
-    _mode = Mode::List;
+    set_mode(Mode::List);
+}
+
+void NotesScreen::set_mode(Mode m)
+{
+    _mode = m;
+    // Без A164: правка и поиск набираются пальцем, остальное — только кнопки.
+    // Заодно это единственное место, где экран говорит панели о смене режима.
+    if (m == Mode::Edit || m == Mode::Search) {
+        ui::soft_keyboard().show_full();
+    } else {
+        ui::soft_keyboard().show_bar();
+    }
+}
+
+void NotesScreen::force_redraw()
+{
+    // Список под клавиатурой укорачивается, текст документа тоже: всё, что
+    // нарисовано, относится к прежней высоте области.
+    _list_valid = false;
+    _redraw_all = true;
 }
 
 bool NotesScreen::dirty() const
@@ -296,14 +340,14 @@ void NotesScreen::prev_page()
 void NotesScreen::clamp_scroll()
 {
     const int count = static_cast<int>(_count);
-    if (count <= kVisibleRows) {
+    if (count <= list_rows()) {
         _first = 0;
         return;
     }
     if (_first > _selected) _first = _selected;
-    if (_selected >= _first + kVisibleRows) _first = _selected - kVisibleRows + 1;
+    if (_selected >= _first + list_rows()) _first = _selected - list_rows() + 1;
     if (_first < 0) _first = 0;
-    if (_first > count - kVisibleRows) _first = count - kVisibleRows;
+    if (_first > count - list_rows()) _first = count - list_rows();
 }
 
 void NotesScreen::open_selected()
@@ -340,7 +384,7 @@ bool NotesScreen::open_doc(const char* rel)
     _scroll = 0;
     _scroll_delta = 0;
     _desired_col = 0;
-    _mode = Mode::View;
+    set_mode(Mode::View);
     _error[0] = '\0';
     _notice_ok = false;
 
@@ -369,9 +413,9 @@ void NotesScreen::after_edit(bool text_changed)
 
     const int first_before = _scroll;
     if (static_cast<int>(row) < _scroll) _scroll = static_cast<int>(row);
-    if (static_cast<int>(row) >= _scroll + kTextRows) _scroll = static_cast<int>(row) - kTextRows + 1;
+    if (static_cast<int>(row) >= _scroll + text_rows()) _scroll = static_cast<int>(row) - text_rows() + 1;
 
-    const int max_scroll = _rows > kTextRows ? _rows - kTextRows : 0;
+    const int max_scroll = _rows > text_rows() ? _rows - text_rows() : 0;
     if (_scroll < 0) _scroll = 0;
     if (_scroll > max_scroll) _scroll = max_scroll;
 
@@ -407,7 +451,7 @@ void NotesScreen::after_edit(bool text_changed)
 void NotesScreen::begin_edit()
 {
     if (_ed.data == nullptr) return;
-    _mode = Mode::Edit;
+    set_mode(Mode::Edit);
     // Каретка в начало: правка начинается с осмотра, а не с конца текста.
     _ed.caret = 0;
     _desired_col = 0;
@@ -501,12 +545,12 @@ void NotesScreen::request_leave_edit()
 {
     if (_dirty) {
         _confirm = ConfirmKind::DiscardEdits;
-        _mode = Mode::Confirm;
+        set_mode(Mode::Confirm);
         _redraw_footer = true;
         return;
     }
 
-    _mode = Mode::View;
+    set_mode(Mode::View);
     after_edit(false);
     _redraw_all = true;
 }
@@ -542,7 +586,7 @@ bool NotesScreen::onKey(const hw::KeyEvent& ev)
             }
             return true;  // выйти из экрана
         case Mode::Search:
-            _mode = Mode::List;
+            set_mode(Mode::List);
             if (_from_search) {
                 // Искали — Esc возвращает полный список, как обещает подсказка.
                 _query[0] = '\0';
@@ -551,7 +595,7 @@ bool NotesScreen::onKey(const hw::KeyEvent& ev)
             _redraw_all = true;
             return false;
         case Mode::View:
-            _mode = Mode::List;
+            set_mode(Mode::List);
             _list_valid = false;
             _redraw_all = true;
             return false;
@@ -566,7 +610,7 @@ bool NotesScreen::onKey(const hw::KeyEvent& ev)
         if (is_special(ev, keymap::Special::Enter)) {
             if (_query[0] == '\0') {
                 // Пустой запрос — не поиск, а возврат к полному списку.
-                _mode = Mode::List;
+                set_mode(Mode::List);
                 reload();
             } else {
                 run_search();
@@ -680,7 +724,7 @@ bool NotesScreen::onKey(const hw::KeyEvent& ev)
             return false;
         }
         if (is_special(ev, keymap::Special::Down)) {
-            const int max_scroll = _rows > kTextRows ? _rows - kTextRows : 0;
+            const int max_scroll = _rows > text_rows() ? _rows - text_rows() : 0;
             if (_scroll < max_scroll) {
                 ++_scroll;
                 _scroll_delta = (_scroll_delta < 0) ? 0 : _scroll_delta + 1;
@@ -701,7 +745,7 @@ bool NotesScreen::onKey(const hw::KeyEvent& ev)
     // принимаем оба: подсказка обещает поиск по «/», а набрать его в русской
     // раскладке нельзя.
     if (is_char(ev) && (ev.utf8[0] == '/' || strcmp(ev.utf8, "ю") == 0)) {
-        _mode = Mode::Search;
+        set_mode(Mode::Search);
         _query[0] = '\0';
         _error[0] = '\0';
         _notice_ok = false;
@@ -760,7 +804,7 @@ bool NotesScreen::onKey(const hw::KeyEvent& ev)
     if (is_special(ev, keymap::Special::Delete)) {
         if (_count > 0) {
             _confirm = ConfirmKind::Delete;
-            _mode = Mode::Confirm;
+            set_mode(Mode::Confirm);
             _redraw_footer = true;
         }
         return false;
@@ -808,7 +852,7 @@ void NotesScreen::new_note()
     _scroll = 0;
     _scroll_delta = 0;
     _desired_col = 0;
-    _mode = Mode::Edit;
+    set_mode(Mode::Edit);
     _from_search = false;
     _error[0] = '\0';
     _notice_ok = false;
@@ -843,7 +887,7 @@ void NotesScreen::run_search()
     _first = 0;
     _from_search = true;
     _list_valid = false;
-    _mode = Mode::List;
+    set_mode(Mode::List);
 
     // Поиск отдаёт не больше kMaxListedDocs и о страницах не знает: он читает
     // весь архив и обрезает результат. Поэтому offset обнуляем — иначе «N из M»
@@ -887,16 +931,16 @@ void NotesScreen::resolve_confirm(bool confirmed)
             // ПРАВЛЕНЫЙ текст, и просмотр показал бы несохранённое — то есть
             // «выйти без сохранения» ничего бы не отменило.
             _dirty = false;
-            _mode = Mode::View;
+            set_mode(Mode::View);
             if (!open_doc(_rel)) {
                 // Файл успели удалить или карта отвалилась — в список, там
                 // причина уже показана.
-                _mode = Mode::List;
+                set_mode(Mode::List);
                 _list_valid = false;
             }
             _redraw_all = true;
         } else {
-            _mode = Mode::Edit;
+            set_mode(Mode::Edit);
             _redraw_all = true;
         }
         return;
@@ -907,20 +951,20 @@ void NotesScreen::resolve_confirm(bool confirmed)
         return;
     }
 
-    _mode = Mode::List;
+    set_mode(Mode::List);
     _redraw_footer = true;
 }
 
 void NotesScreen::confirm_delete(bool confirmed)
 {
     if (!confirmed) {
-        _mode = Mode::List;
+        set_mode(Mode::List);
         _redraw_all = true;
         return;
     }
 
     if (_docs == nullptr || _count == 0) {
-        _mode = Mode::List;
+        set_mode(Mode::List);
         return;
     }
 
@@ -929,7 +973,7 @@ void NotesScreen::confirm_delete(bool confirmed)
 
     char err[200];
     if (!_docs->remove(rel, err, sizeof(err))) {
-        _mode = Mode::List;
+        set_mode(Mode::List);
         fail(err[0] != '\0' ? err : "Не удалось удалить документ");
         return;
     }
@@ -948,7 +992,7 @@ void NotesScreen::confirm_delete(bool confirmed)
     }
 
     reload();
-    _mode = Mode::List;
+    set_mode(Mode::List);
 
     char msg[128];
     snprintf(msg, sizeof(msg), "Удалён %s", rel);
@@ -962,7 +1006,7 @@ bool NotesScreen::onTouch(int x, int y)
 {
     (void)x;
     if (_mode != Mode::List) return false;
-    if (y < kListY || y >= kListY + kVisibleRows * kRowH) return false;
+    if (y < kListY || y >= kListY + list_rows() * kRowH) return false;
 
     const int row = _first + (y - kListY) / kRowH;
     if (row < 0 || row >= static_cast<int>(_count)) return false;
@@ -997,7 +1041,7 @@ void NotesScreen::draw()
             // Полоса состояния и ошибки: в списке статуса нет, но на этом месте
             // осталась бы строка «строка 3, столбец 5» из просмотра, из
             // которого мы сюда вернулись.
-            M5.Display.fillRect(0, kStatusY, M5.Display.width(), ui::kHintY - 8 - kStatusY, TFT_BLACK);
+            ui::soft_clear(status_y());
             draw_header();
             draw_list();
             draw_footer();
@@ -1130,13 +1174,13 @@ void NotesScreen::draw_header()
 
 void NotesScreen::draw_list()
 {
-    const int list_h = kVisibleRows * kRowH;
+    const int list_h = list_rows() * kRowH;
 
     // Пока вводится запрос, прежний список к нему не относится. Показывать его
     // под строкой «Поиск: филь» значило бы выдавать старые результаты за
     // найденные по этому запросу.
     if (_mode == Mode::Search) {
-        M5.Display.fillRect(0, kListY, M5.Display.width(), kStatusY - kListY, TFT_BLACK);
+        M5.Display.fillRect(0, kListY, M5.Display.width(), status_y() - kListY, TFT_BLACK);
         ui::text("Введите запрос и нажмите Enter.", kMargin, kListY + 20, kColorDim);
         ui::text("Ищем по заголовкам и тексту документов.", kMargin, kListY + 48, kColorFaint);
         _drawn_selected = _selected;
@@ -1146,7 +1190,7 @@ void NotesScreen::draw_list()
     }
 
     if (_count == 0) {
-        M5.Display.fillRect(0, kListY, M5.Display.width(), kStatusY - kListY, TFT_BLACK);
+        M5.Display.fillRect(0, kListY, M5.Display.width(), status_y() - kListY, TFT_BLACK);
 
         if (_docs != nullptr && !_docs->ready()) {
             ui::text("SD-карта не видна — архив пуст.", kMargin, kListY + 20, kColorBad);
@@ -1166,7 +1210,7 @@ void NotesScreen::draw_list()
     }
 
     int rows = 0;
-    for (int i = 0; i < kVisibleRows; ++i) {
+    for (int i = 0; i < list_rows(); ++i) {
         if (_first + i >= static_cast<int>(_count)) break;
         draw_row(i, true);
         ++rows;
@@ -1177,9 +1221,9 @@ void NotesScreen::draw_list()
     // Список стал короче — чистим остаток области списка, но не полосу
     // состояния: там может висеть уведомление, и стирать его при каждом
     // сдвиге выбора нельзя.
-    if (rows < kVisibleRows) {
+    if (rows < list_rows()) {
         const int from = kListY + rows * kRowH;
-        M5.Display.fillRect(0, from, M5.Display.width(), kStatusY - from, TFT_BLACK);
+        M5.Display.fillRect(0, from, M5.Display.width(), status_y() - from, TFT_BLACK);
     }
 
     draw_scrollbar();
@@ -1190,7 +1234,7 @@ void NotesScreen::draw_list()
 
 void NotesScreen::draw_row(int row, bool fill_bg)
 {
-    if (row < 0 || row >= kVisibleRows) return;
+    if (row < 0 || row >= list_rows()) return;
 
     const int idx = _first + row;
     if (idx < 0 || idx >= static_cast<int>(_count)) return;
@@ -1222,16 +1266,16 @@ void NotesScreen::draw_row(int row, bool fill_bg)
 void NotesScreen::draw_scrollbar()
 {
     const int x = scrollbar_x();
-    M5.Display.fillRect(x, kListY, kScrollW, kVisibleRows * kRowH, TFT_BLACK);
-    if (_count <= static_cast<size_t>(kVisibleRows)) return;
+    M5.Display.fillRect(x, kListY, kScrollW, list_rows() * kRowH, TFT_BLACK);
+    if (_count <= static_cast<size_t>(list_rows())) return;
 
-    const int track_h = kVisibleRows * kRowH;
+    const int track_h = list_rows() * kRowH;
     M5.Display.fillRect(x, kListY, kScrollW, track_h, kColorFrame);
 
-    int thumb_h = static_cast<int>(static_cast<long>(track_h) * kVisibleRows / static_cast<long>(_count));
+    int thumb_h = static_cast<int>(static_cast<long>(track_h) * list_rows() / static_cast<long>(_count));
     if (thumb_h < 20) thumb_h = 20;
 
-    const int max_first = static_cast<int>(_count) - kVisibleRows;
+    const int max_first = static_cast<int>(_count) - list_rows();
     const int travel = track_h - thumb_h;
     const int thumb_y = kListY + (max_first > 0 ? travel * _first / max_first : 0);
     M5.Display.fillRect(x, thumb_y, kScrollW, thumb_h, kColorDim);
@@ -1248,10 +1292,10 @@ void NotesScreen::draw_text(bool with_caret)
     // Чистим до строки состояния, а не до последней строки сетки: между ними
     // 8 пикселей, и в них оставались бы обрезки строк списка, из которого
     // документ открыли.
-    M5.Display.fillRect(0, kTextY, M5.Display.width(), kStatusY - kTextY, TFT_BLACK);
+    M5.Display.fillRect(0, kTextY, M5.Display.width(), status_y() - kTextY, TFT_BLACK);
 
     static char line[512];
-    for (int i = 0; i < kTextRows; ++i) {
+    for (int i = 0; i < text_rows(); ++i) {
         const int row = _scroll + i;
         if (row >= _rows) break;
 
@@ -1276,7 +1320,7 @@ void NotesScreen::draw_text_row(int row)
     if (row < 0 || row >= _rows || _row_offsets == nullptr) return;
 
     const int screen_row = row - _scroll;
-    if (screen_row < 0 || screen_row >= kTextRows) return;
+    if (screen_row < 0 || screen_row >= text_rows()) return;
 
     const size_t from = _row_offsets[row];
     const size_t to = row + 1 <= _rows ? _row_offsets[row + 1] : _ed.len;
@@ -1298,21 +1342,21 @@ void NotesScreen::draw_text_row(int row)
 /// рисуются только открывшиеся строки: одна на нажатие.
 ///
 /// Условия, без которых сдвиг неверен: окно уже было нарисовано, его «форма»
-/// не изменилась (всегда kTextRows строк) и сдвиг не больше высоты области.
+/// не изменилась (всегда text_rows() строк) и сдвиг не больше высоты области.
 bool NotesScreen::shift_text(int dy)
 {
     if (_drawn_scroll < 0) return false;
     if (dy == 0) return false;
 
-    const int area_h = kTextRows * kLineH;
+    const int area_h = text_rows() * kLineH;
     const int shift = dy * kLineH;
     if (shift <= -area_h || shift >= area_h) return false;
 
     // Сдвиг верен, только когда и старое, и новое окно заполнены до конца:
     // у последней страницы внизу пусто, и копирование притащило бы туда
     // строки, которых уже нет.
-    if (_drawn_scroll + kTextRows > _rows) return false;
-    if (_scroll + kTextRows > _rows) return false;
+    if (_drawn_scroll + text_rows() > _rows) return false;
+    if (_scroll + text_rows() > _rows) return false;
 
     // Каретка на панели есть — сдвиг её не потащит; её рисуем заново.
     _drawn_caret_row = -1;
@@ -1327,8 +1371,8 @@ bool NotesScreen::shift_text(int dy)
         const int d = -shift;
         // Окно уехало вверх (листаем к концу): полоса открылась внизу.
         M5.Display.copyRect(0, kTextY, M5.Display.width(), area_h - d, 0, kTextY + d);
-        // `dy` отрицателен: открылись строки с `kTextRows + dy` до последней.
-        for (int i = kTextRows + dy; i < kTextRows; ++i)
+        // `dy` отрицателен: открылись строки с `text_rows() + dy` до последней.
+        for (int i = text_rows() + dy; i < text_rows(); ++i)
             draw_text_row(_scroll + i);
     }
 
@@ -1344,7 +1388,7 @@ void NotesScreen::draw_caret()
     // бы висеть на старом месте — выглядело бы как две каретки.
     if (_drawn_caret_row >= 0 && _drawn_caret_col >= 0) {
         const int old_y = kTextY + (_drawn_caret_row - _scroll) * kLineH;
-        if (old_y >= kTextY && old_y < kTextY + kTextRows * kLineH) {
+        if (old_y >= kTextY && old_y < kTextY + text_rows() * kLineH) {
             // Перерисовываем строку под прежним курсором, а не заливаем фон:
             // заливка стёрла бы букву, которая там стоит.
             const int row = _drawn_caret_row;
@@ -1365,7 +1409,7 @@ void NotesScreen::draw_caret()
     textlayout::caret_row_col(_ed.data, _ed.len, _ed.caret, chars_per_line(), &caret_row, &caret_col);
 
     const int y = kTextY + (static_cast<int>(caret_row) - _scroll) * kLineH;
-    if (y >= kTextY && y < kTextY + kTextRows * kLineH) {
+    if (y >= kTextY && y < kTextY + text_rows() * kLineH) {
         const int x = kMargin + static_cast<int>(caret_col) * gw;
         M5.Display.fillRect(x, y, 2, kLineH, kColorCaret);
         _drawn_caret_row = static_cast<int>(caret_row);
@@ -1378,34 +1422,34 @@ void NotesScreen::draw_caret()
 
 void NotesScreen::draw_status()
 {
-    M5.Display.fillRect(0, kStatusY, M5.Display.width(), ui::kHintY - 8 - kStatusY, TFT_BLACK);
+    ui::soft_clear(status_y());
 
     static char buf[176];
 
     if (_mode == Mode::View) {
         snprintf(buf, sizeof(buf), "%d строк · Enter — править · ↑↓ — прокрутка", _rows);
-        ui::text(buf, kMargin, kStatusY, kColorFaint);
+        ui::text(buf, kMargin, status_y(), kColorFaint);
     } else {
         size_t row = 0;
         size_t col = 0;
         textlayout::caret_row_col(_ed.data, _ed.len, _ed.caret, chars_per_line(), &row, &col);
         snprintf(buf, sizeof(buf), "строка %u, столбец %u · %s", static_cast<unsigned>(row + 1),
             static_cast<unsigned>(col + 1), _dirty ? "не сохранено" : "сохранено");
-        ui::text(buf, kMargin, kStatusY, _dirty ? kColorBad : kColorFaint);
+        ui::text(buf, kMargin, status_y(), _dirty ? kColorBad : kColorFaint);
     }
 
     // Сообщение об ошибке сохранения обязано быть видно и из редактора: без
     // этого Ctrl+S на полном буфере молча не срабатывал бы, и пользователь
     // считал бы текст сохранённым.
     if (_error[0] != '\0') {
-        ui::text(ui::fit_width(_error, M5.Display.width() - 2 * kMargin, _scratch, sizeof(_scratch)), kMargin, kErrorY,
-            _notice_ok ? kColorDim : kColorBad);
+        ui::text(ui::fit_width(_error, M5.Display.width() - 2 * kMargin, _scratch, sizeof(_scratch)), kMargin,
+            error_y(), _notice_ok ? kColorDim : kColorBad);
     }
 }
 
 void NotesScreen::draw_footer()
 {
-    M5.Display.fillRect(0, kErrorY, M5.Display.width(), ui::kHintY - 8 - kErrorY, TFT_BLACK);
+    ui::soft_clear(error_y());
 
     static char buf[192];
 
@@ -1424,38 +1468,64 @@ void NotesScreen::draw_footer()
         } else {
             buf[0] = '\0';
         }
-        ui::text(ui::fit_width(buf, M5.Display.width() - 2 * kMargin, _scratch, sizeof(_scratch)), kMargin, kErrorY,
+        ui::text(ui::fit_width(buf, M5.Display.width() - 2 * kMargin, _scratch, sizeof(_scratch)), kMargin, error_y(),
             kColorBad);
-        ui::text(keys, kMargin, kErrorY + 24, kColorDim);
+        ui::text(keys, kMargin, error_y() + 24, kColorDim);
         return;
     }
 
     if (_error[0] != '\0') {
-        ui::text(ui::fit_width(_error, M5.Display.width() - 2 * kMargin, _scratch, sizeof(_scratch)), kMargin, kErrorY,
-            _notice_ok ? kColorDim : kColorBad);
+        ui::text(ui::fit_width(_error, M5.Display.width() - 2 * kMargin, _scratch, sizeof(_scratch)), kMargin,
+            error_y(), _notice_ok ? kColorDim : kColorBad);
     }
 }
 
 void NotesScreen::draw_hints()
 {
-    M5.Display.fillRect(0, ui::kHintY - 8, M5.Display.width(), 34, TFT_BLACK);
+    ui::soft_clear_hints();
 
     // В подтверждении клавиши написаны в самом вопросе, а подсказки прежнего
-    // режима к нему не относятся.
-    if (_mode == Mode::Confirm) return;
+    // режима к нему не относятся. Кнопки — те же две клавиши из вопроса.
+    if (_mode == Mode::Confirm) {
+        const ui::SoftAction a[] = {ui::soft_action_special("Да", keymap::Special::Enter),
+            ui::soft_action_special("Нет", keymap::Special::Escape)};
+        ui::soft_hints(a, 2, false);
+        return;
+    }
 
+    // Кнопки вместо подсказки, когда A164 нет: события — те же клавиши.
     if (_mode == Mode::Edit) {
+        const ui::SoftAction a[] = {ui::soft_action_ctrl("Сохранить", 's'), ui::soft_action_ctrl("Отменить", 'z'),
+            ui::soft_action_special("Выйти", keymap::Special::Escape)};
+        if (!ui::soft_hints(a, 3)) return;
         ui::text("Enter — новая строка · Ctrl+S — сохранить · Ctrl+Z — отмена · Esc — выйти", kMargin, ui::kHintY,
             kColorFaint);
         return;
     }
     if (_mode == Mode::Search) {
+        const ui::SoftAction a[] = {ui::soft_action_special("Искать", keymap::Special::Enter),
+            ui::soft_action_special("Отмена", keymap::Special::Escape)};
+        if (!ui::soft_hints(a, 2)) return;
         ui::text("Введите запрос · Enter — искать · Esc — отмена", kMargin, ui::kHintY, kColorFaint);
         return;
     }
     if (_mode == Mode::View) {
+        // Читать ответ пальцем можно, печатать нечего — буквы только накрыли бы
+        // подсказку «↑↓ — прокрутка» под ними.
+        const ui::SoftAction a[] = {ui::soft_action_special("Править", keymap::Special::Enter),
+            ui::soft_action_special("К списку", keymap::Special::Escape)};
+        if (!ui::soft_hints(a, 2, false)) return;
         ui::text("Enter — править · ↑↓ — прокрутка · Esc — к списку", kMargin, ui::kHintY, kColorFaint);
         return;
+    }
+
+    // Список: открыть, новая, поиск, удалить, в чат.
+    {
+        const ui::SoftAction a[] = {ui::soft_action_special("Открыть", keymap::Special::Enter),
+            ui::soft_action_ctrl("Новая", 'n'), ui::soft_action_char("Поиск", '/'),
+            ui::soft_action_special("Удалить", keymap::Special::Delete),
+            ui::soft_action_special("В чат", keymap::Special::Escape)};
+        if (!ui::soft_hints(a, 5, false)) return;
     }
     // Подсказка о страницах — только когда они есть: на архиве из пяти
     // документов «← →» занимали бы место, ничего не делая.
