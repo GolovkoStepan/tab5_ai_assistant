@@ -724,7 +724,8 @@ void force_redraw_screen()
     case Screen::About: g_about_screen.force_redraw(); break;
     case Screen::Help: g_help_screen.force_redraw(); break;
     case Screen::Ota: g_ota_screen.invalidate(); break;
-    // У диагностики нет ни полей ввода, ни кнопок: панели там не бывает.
+    // У диагностики нет ни полей ввода, ни кнопок — только полоса внизу, и та
+    // живёт отдельно (см. switch_screen). Перерисовывать ей нечего: букв нет.
     case Screen::Diagnostic: drawAll(); break;
     }
 }
