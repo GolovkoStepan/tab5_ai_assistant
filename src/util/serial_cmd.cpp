@@ -220,6 +220,14 @@ Kind parse(const char* line, size_t len, const char** out_text, size_t* out_len)
         return args.start ? Kind::C6Update : Kind::C6Status;
     }
 
+    // `rm <файл> yes` — удалить файл с карты. Аргументы разбирает отдельная
+    // функция, как у `c6`: их два, и в `out_text` они не помещаются.
+    if (starts_with_ci(s, n, "rm") && (n == 2 || is_space(s[2]))) {
+        const RmArgs args = parse_rm(s, n);
+        if (!args.valid) return Kind::Help;
+        return Kind::Rm;
+    }
+
     // `halluc <текст>` — чистка галлюцинаций распознавания. Проверяется без
     // микрофона и без денег: нужную фразу не всегда скажешь в тишине (а именно
     // в тишине Whisper и «вспоминает» субтитры к фильмам).
@@ -309,6 +317,7 @@ const char* help_text()
            "\"say\" — озвучить последний ответ, \"say <текст>\" — озвучить текст; "
            "\"voice\" — что настроено для голоса; "
            "\"c6\" — версии прошивки сопроцессора C6 и хоста, \"c6 update <файл> yes\" — прошить C6; "
+           "\"rm <файл> yes\" — удалить файл с карты; "
            "\"key <клавиша>\" — синтетическое нажатие: key ctrl+e, key ctrl+p, key esc; "
            "\"soft …\" — экранная клавиатура: soft, soft full, soft press <подпись>; "
            "\"help\" — эта подсказка";
@@ -623,6 +632,45 @@ const char* c6_help_text()
 {
     return "Serial: \"c6\" — версии прошивки C6 и хоста; "
            "\"c6 update <файл> yes\" — прошить C6 образом с карты (без \"yes\" откажет)";
+}
+
+RmArgs parse_rm(const char* line, size_t len)
+{
+    RmArgs args;
+    if (line == nullptr || len < 2) return args;
+    if (!starts_with_ci(line, len, "rm")) return args;
+    // «rmdir», «rmx» — не наша команда.
+    if (len > 2 && !is_space(line[2])) return args;
+
+    size_t i = 2;
+    while (i < len && is_space(line[i]))
+        ++i;
+
+    // Файл обязателен: `rm` без пути не значит «убери что-нибудь».
+    if (i >= len) return args;
+    const size_t path_start = i;
+    while (i < len && !is_space(line[i]))
+        ++i;
+    args.path = line + path_start;
+    args.path_len = i - path_start;
+
+    while (i < len && is_space(line[i]))
+        ++i;
+    if (i < len) {
+        // После пути допустимо ровно одно слово — `yes`. Любое другое значит,
+        // что человек написал не то, а удаление необратимо.
+        if (!word_is(line + i, len - i, "yes")) return args;
+        args.confirmed = true;
+    }
+
+    args.valid = true;
+    return args;
+}
+
+const char* rm_help_text()
+{
+    return "Serial: \"rm <файл> yes\" — удалить файл с карты (без \"yes\" откажет); "
+           "config.json, /notes и /chats не удаляются никогда";
 }
 
 namespace {

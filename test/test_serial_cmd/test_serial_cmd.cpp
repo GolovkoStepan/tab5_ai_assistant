@@ -1187,6 +1187,69 @@ void test_help_mentions_c6()
     TEST_ASSERT_NOT_NULL(strstr(serialcmd::c6_help_text(), "c6 update"));
 }
 
+/// `rm <файл>` без `yes` разбирается, но не подтверждён: main по этому флагу
+/// откажет. Проверяется разбор, а не решение.
+void test_rm_needs_yes()
+{
+    const char* line = "rm /esp32c6.bin";
+    const serialcmd::RmArgs a = serialcmd::parse_rm(line, strlen(line));
+    TEST_ASSERT_TRUE(a.valid);
+    TEST_ASSERT_FALSE(a.confirmed);
+    TEST_ASSERT_EQUAL_size_t(12, a.path_len);
+    TEST_ASSERT_EQUAL_STRING_LEN("/esp32c6.bin", a.path, a.path_len);
+
+    TEST_ASSERT_EQUAL_INT(static_cast<int>(serialcmd::Kind::Rm),
+        static_cast<int>(serialcmd::parse(line, strlen(line), nullptr, nullptr)));
+}
+
+/// Полная форма: путь и `yes`. Регистр слова не важен, путь — важен.
+void test_rm_with_yes()
+{
+    const char* line = "rm /c6_badhash.bin yes";
+    const serialcmd::RmArgs a = serialcmd::parse_rm(line, strlen(line));
+    TEST_ASSERT_TRUE(a.valid);
+    TEST_ASSERT_TRUE(a.confirmed);
+    TEST_ASSERT_EQUAL_STRING_LEN("/c6_badhash.bin", a.path, a.path_len);
+
+    const char* upper = "rm /ESP32C6.BIN YES";
+    const serialcmd::RmArgs b = serialcmd::parse_rm(upper, strlen(upper));
+    TEST_ASSERT_TRUE(b.valid);
+    TEST_ASSERT_TRUE(b.confirmed);
+    TEST_ASSERT_EQUAL_STRING_LEN("/ESP32C6.BIN", b.path, b.path_len);
+}
+
+/// Мусор после пути — не команда: удаление необратимо, угадывать нельзя.
+void test_rm_rejects_garbage()
+{
+    TEST_ASSERT_FALSE(serialcmd::parse_rm("rm", 2).valid);
+    TEST_ASSERT_FALSE(serialcmd::parse_rm("rm /a.bin maybe", 15).valid);
+    TEST_ASSERT_FALSE(serialcmd::parse_rm("rmdir /a", 8).valid);
+    TEST_ASSERT_FALSE(serialcmd::parse_rm("rmx /a", 6).valid);
+
+    // Незнакомая форма отвечает подсказкой, а не молчанием.
+    TEST_ASSERT_EQUAL_INT(
+        static_cast<int>(serialcmd::Kind::Help), static_cast<int>(serialcmd::parse("rm", 2, nullptr, nullptr)));
+    TEST_ASSERT_EQUAL_INT(static_cast<int>(serialcmd::Kind::Help),
+        static_cast<int>(serialcmd::parse("rm /a.bin maybe", 15, nullptr, nullptr)));
+}
+
+/// Слово, начинающееся с «rm», остаётся вопросом модели.
+void test_rm_prefix_word_is_a_question()
+{
+    const char* text = nullptr;
+    size_t len = 0;
+    TEST_ASSERT_EQUAL_INT(
+        static_cast<int>(serialcmd::Kind::Unknown), static_cast<int>(serialcmd::parse("rmi", 3, &text, &len)));
+}
+
+/// Подсказка называет команду и предупреждает о `yes`.
+void test_help_mentions_rm()
+{
+    TEST_ASSERT_NOT_NULL(strstr(serialcmd::help_text(), "rm <файл>"));
+    TEST_ASSERT_NOT_NULL(strstr(serialcmd::rm_help_text(), "rm <файл>"));
+    TEST_ASSERT_NOT_NULL(strstr(serialcmd::rm_help_text(), "yes"));
+}
+
 int main(int, char**)
 {
     UNITY_BEGIN();
@@ -1283,5 +1346,10 @@ int main(int, char**)
     RUN_TEST(test_c6_rejects_garbage);
     RUN_TEST(test_c6_prefix_word_is_a_question);
     RUN_TEST(test_help_mentions_c6);
+    RUN_TEST(test_rm_needs_yes);
+    RUN_TEST(test_rm_with_yes);
+    RUN_TEST(test_rm_rejects_garbage);
+    RUN_TEST(test_rm_prefix_word_is_a_question);
+    RUN_TEST(test_help_mentions_rm);
     return UNITY_END();
 }

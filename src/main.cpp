@@ -1317,6 +1317,18 @@ ui::OtaScreen::View build_ota_view()
 /// флеш потребовала бы держать открытыми источник, `Update` и состояние между
 /// кадрами, то есть намного больше кода и памяти, чем стоит удобство. Экран
 /// показывает прогресс до и после, но кадры между порциями не рисуются.
+/// Лежит ли путь внутри каталога `dir` (с границей сегмента).
+///
+/// Простое `strncmp` запретило бы `/notes2` вместе с `/notes`: совпал бы
+/// префикс, а это другой файл. Граница — конец строки или `/` сразу после
+/// каталога. Нужно для `rm`: архив и настройки не удаляются никогда.
+bool starts_with_dir(const char* path, const char* dir)
+{
+    const size_t n = strlen(dir);
+    if (strncmp(path, dir, n) != 0) return false;
+    return path[n] == '\0' || path[n] == '/';
+}
+
 /// Печать прогресса записи по Serial.
 ///
 /// Каждые 5 % вместо каждой порции: 4 КБ — это ~700 сообщений на образ
@@ -2628,6 +2640,70 @@ void poll_serial_command()
                     Serial.printf("Serial: C6 — %s (%u из %u байт, sha256 %.16s…)\n", report.text,
                         static_cast<unsigned>(report.written), static_cast<unsigned>(report.total), report.sha256);
                     if (ok) Serial.println("Serial: перезагрузите плату — версия C6 проверяется при старте");
+                    break;
+                }
+                case serialcmd::Kind::Rm: {
+                    const serialcmd::RmArgs args = serialcmd::parse_rm(line, len);
+                    if (!args.valid || args.path == nullptr) {
+                        Serial.println(serialcmd::rm_help_text());
+                        break;
+                    }
+                    if (!args.confirmed) {
+                        // Удаление необратимо: без карты в руках вернуть файл
+                        // нечем. Случайно набранная строка этого делать не
+                        // должна.
+                        Serial.println("Serial: без \"yes\" не удаляю — добавьте yes, если это тот файл");
+                        break;
+                    }
+                    char rm_path[200];
+                    if (args.path_len >= sizeof(rm_path)) {
+                        Serial.println("Serial: путь слишком длинный");
+                        break;
+                    }
+                    memcpy(rm_path, args.path, args.path_len);
+                    rm_path[args.path_len] = '\0';
+
+                    // Путь — от корня карты, и наружу выходить некуда: `..`
+                    // здесь означал бы файл вне карты, а `rm` подаётся рукой.
+                    if (rm_path[0] != '/' || strstr(rm_path, "..") != nullptr) {
+                        Serial.println("Serial: путь должен начинаться с / и не содержать ..");
+                        break;
+                    }
+
+                    // Служебные файлы не удаляются НИКОГДА — даже с `yes`.
+                    // «Введите yes» не защищает: человек может подтвердить не
+                    // глядя, а цена — настройки или весь архив с тредами.
+                    // Сравнение по префиксу с границей, чтобы `/notes2` не
+                    // попал под запрет `/notes`.
+                    const bool is_config = strcmp(rm_path, cfg::kConfigPath) == 0;
+                    const bool in_notes = starts_with_dir(rm_path, cfg::kNotesDir);
+                    const bool in_chats = starts_with_dir(rm_path, cfg::kChatsDir);
+                    if (is_config || in_notes || in_chats) {
+                        Serial.printf("Serial: %s не удаляю — это настройки, архив или треды\n", rm_path);
+                        break;
+                    }
+
+                    if (!SD_MMC.exists(rm_path)) {
+                        Serial.printf("Serial: %s не найден\n", rm_path);
+                        break;
+                    }
+                    if (!SD_MMC.remove(rm_path)) {
+                        // Карта может быть только для чтения или занята: молчать
+                        // об этом нельзя, иначе «удалил» окажется неправдой.
+                        Serial.printf("Serial: %s удалить не удалось (карта?)\n", rm_path);
+                        break;
+                    }
+                    Serial.printf("Serial: %s удалён\n", rm_path);
+
+                    // Файл `.part` — огрызок прерванного приёма того же имени.
+                    // Оставлять его после удаления цели незачем: следующий
+                    // `put` всё равно начнёт заново.
+                    char part[208];
+                    if (snprintf(part, sizeof(part), "%s.part", rm_path) < static_cast<int>(sizeof(part)) &&
+                        SD_MMC.exists(part)) {
+                        SD_MMC.remove(part);
+                        Serial.printf("Serial: %s удалён\n", part);
+                    }
                     break;
                 }
                 case serialcmd::Kind::Key: {
