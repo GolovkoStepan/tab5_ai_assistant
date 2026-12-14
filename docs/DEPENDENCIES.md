@@ -74,7 +74,7 @@
 | `HTTPClient` | Arduino core | HTTP-клиент для API |
 | `NetworkClientSecure` | Arduino core | TLS |
 | `Preferences` | Arduino core | NVS для секретов |
-| `ESP_HostedOTA` | Arduino core 3.3.5+ | Прошивка сопроцессора C6 (резерв, если Wi-Fi не поднимется) |
+| `ESP_HostedOTA` | Arduino core 3.3.5+ | Прошивка сопроцессора C6 (`hostedBeginUpdate` и далее). Было «резерв, если Wi-Fi не поднимется», стало рабочим путём в v2.0.1: иначе C6 остаётся на заводской 1.4.1, и запись OTA из UI падает (Р-083) |
 | `bblanchon/ArduinoJson` **7.4.3** | PlatformIO (`bblanchon/ArduinoJson@7.4.3`) | Разбор ответа API и строк треда |
 
 ArduinoJson используется **только на разбор**: тело запроса собирается вручную

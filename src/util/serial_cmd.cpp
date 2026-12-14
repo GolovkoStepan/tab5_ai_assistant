@@ -211,6 +211,15 @@ Kind parse(const char* line, size_t len, const char** out_text, size_t* out_len)
     // синтеза, включена ли автоозвучка. Ничего не делает и денег не стоит.
     if (starts_with_ci(s, n, "voice") && (n == 5 || is_space(s[5]))) return Kind::VoiceStatus;
 
+    // `c6` и `c6 update <файл> yes` — прошивка сопроцессора. Как и у `ota`,
+    // аргументы разбирает отдельная функция: их до трёх, и в `out_text` они не
+    // помещаются.
+    if (starts_with_ci(s, n, "c6") && (n == 2 || is_space(s[2]))) {
+        const C6Args args = parse_c6(s, n);
+        if (!args.valid) return Kind::Help;
+        return args.start ? Kind::C6Update : Kind::C6Status;
+    }
+
     // `halluc <текст>` — чистка галлюцинаций распознавания. Проверяется без
     // микрофона и без денег: нужную фразу не всегда скажешь в тишине (а именно
     // в тишине Whisper и «вспоминает» субтитры к фильмам).
@@ -299,6 +308,7 @@ const char* help_text()
            "\"stt\" — начать запись голосом, \"stt end\" — остановить и распознать; "
            "\"say\" — озвучить последний ответ, \"say <текст>\" — озвучить текст; "
            "\"voice\" — что настроено для голоса; "
+           "\"c6\" — версии прошивки сопроцессора C6 и хоста, \"c6 update <файл> yes\" — прошить C6; "
            "\"key <клавиша>\" — синтетическое нажатие: key ctrl+e, key ctrl+p, key esc; "
            "\"soft …\" — экранная клавиатура: soft, soft full, soft press <подпись>; "
            "\"help\" — эта подсказка";
@@ -561,6 +571,58 @@ const char* batt_help_text()
 {
     return "Serial: \"batt <процент>\" — подменить заряд на 10 с (проверка порогов разряда), "
            "\"batt auto\" — вернуть настоящее измерение";
+}
+
+C6Args parse_c6(const char* line, size_t len)
+{
+    C6Args args;
+    if (line == nullptr || len < 2) return args;
+    if (!starts_with_ci(line, len, "c6")) return args;
+
+    size_t i = 2;
+    // `c6` без хвоста — только версии, это законная команда.
+    while (i < len && is_space(line[i]))
+        ++i;
+    if (i >= len) {
+        args.valid = true;
+        return args;
+    }
+
+    // Слово сравниваем по границе, а не через `word_is`: он требует, чтобы
+    // строка кончилась, а здесь после «update» ещё идёт путь.
+    if (len - i < 6 || !starts_with_ci(line + i, 6, "update")) return args;
+    if (len - i > 6 && !is_space(line[i + 6])) return args;
+    i += 6;
+    while (i < len && is_space(line[i]))
+        ++i;
+
+    // Файл обязателен: `c6 update` без пути не значит «возьми образ сам».
+    if (i >= len) return args;
+    const size_t path_start = i;
+    while (i < len && !is_space(line[i]))
+        ++i;
+    args.path = line + path_start;
+    args.path_len = i - path_start;
+
+    while (i < len && is_space(line[i]))
+        ++i;
+    if (i < len) {
+        // После пути допустимо ровно одно слово — `yes`. Любое другое значит,
+        // что человек написал не то, и молча писать во флеш сопроцессора
+        // нельзя.
+        if (!word_is(line + i, len - i, "yes")) return args;
+        args.confirmed = true;
+    }
+
+    args.valid = true;
+    args.start = true;
+    return args;
+}
+
+const char* c6_help_text()
+{
+    return "Serial: \"c6\" — версии прошивки C6 и хоста; "
+           "\"c6 update <файл> yes\" — прошить C6 образом с карты (без \"yes\" откажет)";
 }
 
 namespace {

@@ -1111,6 +1111,82 @@ void test_help_mentions_soft()
     TEST_ASSERT_NOT_NULL(strstr(serialcmd::soft_help_text(), "soft press"));
 }
 
+/// `c6` без аргументов — только версии, ничего не пишет.
+void test_c6_status_only()
+{
+    const auto kind = serialcmd::parse("c6", 2, nullptr, nullptr);
+    TEST_ASSERT_EQUAL_INT(static_cast<int>(serialcmd::Kind::C6Status), static_cast<int>(kind));
+    // Регистр не важен, как и у остальных команд.
+    TEST_ASSERT_EQUAL_INT(
+        static_cast<int>(serialcmd::Kind::C6Status), static_cast<int>(serialcmd::parse("C6", 2, nullptr, nullptr)));
+
+    const serialcmd::C6Args a = serialcmd::parse_c6("c6", 2);
+    TEST_ASSERT_TRUE(a.valid);
+    TEST_ASSERT_FALSE(a.start);
+    TEST_ASSERT_NULL(a.path);
+}
+
+/// `c6 update <файл>` без `yes` разбирается, но подтверждения нет: main по
+/// этому флагу откажет. Проверяется именно разбор, а не решение.
+void test_c6_update_needs_yes()
+{
+    const char* line = "c6 update /esp32c6.bin";
+    const serialcmd::C6Args a = serialcmd::parse_c6(line, strlen(line));
+    TEST_ASSERT_TRUE(a.valid);
+    TEST_ASSERT_TRUE(a.start);
+    TEST_ASSERT_FALSE(a.confirmed);
+    TEST_ASSERT_EQUAL_size_t(12, a.path_len);
+    TEST_ASSERT_EQUAL_STRING_LEN("/esp32c6.bin", a.path, a.path_len);
+
+    TEST_ASSERT_EQUAL_INT(static_cast<int>(serialcmd::Kind::C6Update),
+        static_cast<int>(serialcmd::parse(line, strlen(line), nullptr, nullptr)));
+}
+
+/// Полная форма: путь и `yes`.
+void test_c6_update_with_yes()
+{
+    const char* line = "c6 update /esp32c6.bin yes";
+    const serialcmd::C6Args a = serialcmd::parse_c6(line, strlen(line));
+    TEST_ASSERT_TRUE(a.valid);
+    TEST_ASSERT_TRUE(a.start);
+    TEST_ASSERT_TRUE(a.confirmed);
+    TEST_ASSERT_EQUAL_STRING_LEN("/esp32c6.bin", a.path, a.path_len);
+
+    // Регистр путей не трогаем: карта чувствительна к нему, и «/ESP32C6.BIN» —
+    // это другой файл, а не тот же.
+    const char* upper = "c6 update /ESP32C6.BIN YES";
+    const serialcmd::C6Args b = serialcmd::parse_c6(upper, strlen(upper));
+    TEST_ASSERT_TRUE(b.valid);
+    TEST_ASSERT_TRUE(b.confirmed);
+    TEST_ASSERT_EQUAL_STRING_LEN("/ESP32C6.BIN", b.path, b.path_len);
+}
+
+/// Мусор после пути — не команда: молча писать во флеш сопроцессора нельзя.
+void test_c6_rejects_garbage()
+{
+    TEST_ASSERT_FALSE(serialcmd::parse_c6("c6 fast", 7).valid);
+    TEST_ASSERT_FALSE(serialcmd::parse_c6("c6 update", 9).valid);
+    TEST_ASSERT_FALSE(serialcmd::parse_c6("c6 update /a.bin maybe", 21).valid);
+    TEST_ASSERT_EQUAL_INT(
+        static_cast<int>(serialcmd::Kind::Help), static_cast<int>(serialcmd::parse("c6 fast", 7, nullptr, nullptr)));
+}
+
+/// Слово, начинающееся с «c6», остаётся вопросом модели.
+void test_c6_prefix_word_is_a_question()
+{
+    const char* text = nullptr;
+    size_t len = 0;
+    TEST_ASSERT_EQUAL_INT(
+        static_cast<int>(serialcmd::Kind::Unknown), static_cast<int>(serialcmd::parse("c60", 3, &text, &len)));
+}
+
+/// Подсказка называет команду.
+void test_help_mentions_c6()
+{
+    TEST_ASSERT_NOT_NULL(strstr(serialcmd::help_text(), "c6 update"));
+    TEST_ASSERT_NOT_NULL(strstr(serialcmd::c6_help_text(), "c6 update"));
+}
+
 int main(int, char**)
 {
     UNITY_BEGIN();
@@ -1201,5 +1277,11 @@ int main(int, char**)
     RUN_TEST(test_soft_rejects_unknown_step);
     RUN_TEST(test_soft_prefix_word_is_not_soft);
     RUN_TEST(test_help_mentions_soft);
+    RUN_TEST(test_c6_status_only);
+    RUN_TEST(test_c6_update_needs_yes);
+    RUN_TEST(test_c6_update_with_yes);
+    RUN_TEST(test_c6_rejects_garbage);
+    RUN_TEST(test_c6_prefix_word_is_a_question);
+    RUN_TEST(test_help_mentions_c6);
     return UNITY_END();
 }

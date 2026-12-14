@@ -15,6 +15,7 @@
 
 #include <M5Unified.h>
 #include <SD_MMC.h>
+#include <esp_heap_caps.h>
 #include <esp_ota_ops.h>
 #include <stdarg.h>
 #include <string.h>
@@ -24,6 +25,7 @@
 #include "hw/api_client.h"
 #include "hw/audio_in.h"
 #include "hw/audio_out.h"
+#include "hw/c6_updater.h"
 #include "hw/chat_store.h"
 #include "hw/clock.h"
 #include "hw/doc_store.h"
@@ -80,6 +82,9 @@ ui::AboutScreen g_about_screen;
 ui::OtaScreen g_ota_screen;
 hw::OtaVerify g_ota_verify;
 hw::OtaUpdater g_ota_updater;
+/// Прошивка сопроцессора C6: без неё расхождение версий роняет запись OTA
+/// ассертом в драйвере SDIO (Р-083).
+hw::C6Updater g_c6_updater;
 
 // Синтетическая клавиша из Serial (`key …`). Очередь из одного события:
 /// `poll_serial_command` кладёт событие, а цикл клавиатуры в следующем кадре
@@ -1345,6 +1350,25 @@ void ota_progress_to_serial(size_t written, size_t total, void* user)
     Serial.printf("Serial: записано %u %%\n", static_cast<unsigned>(pct));
 }
 
+/// Печать прогресса прошивки C6 по Serial.
+///
+/// Каждые 10 %, а не 5: образ C6 — 1,2 МБ, порций вдвое меньше, чем у P4, и
+/// 5 % дали бы строку на каждые две порции. Экран при этом не трогаем: команда
+/// приёмочная, запускается по Serial, и на дисплее в это время может быть что
+/// угодно.
+void c6_progress_to_serial(size_t written, size_t total, void* user)
+{
+    (void)user;
+    if (total == 0) return;
+    const size_t pct = (written * 100) / total;
+    if (pct % 10 != 0) return;
+    static size_t last_pct = 101;
+    if (pct == last_pct) return;
+    last_pct = pct;
+    if (pct == 100) last_pct = 101;
+    Serial.printf("Serial: C6 записано %u %%\n", static_cast<unsigned>(pct));
+}
+
 /// Собрать строку состояния списка релизов.
 ///
 /// Числа, а не «есть обновления»: человек с платой в руках видит, что список
@@ -2543,6 +2567,67 @@ void poll_serial_command()
                     Serial.printf("Serial: ключ API %s, Wi-Fi %s, голосовая работа %s\n",
                         g_settings.secrets().api_key[0] != '\0' ? "задан" : "не задан",
                         g_wifi.connected() ? "есть" : "нет", g_chat_screen.voice_busy() ? "идёт" : "нет");
+                    break;
+                }
+                case serialcmd::Kind::C6Status: {
+                    // Ничего не меняет: только докладывает версии. Нужно
+                    // приёмке — «обновилось ли» иначе видно лишь в журнале
+                    // загрузки, который прокручивается.
+                    hw::C6Updater::Version slave, host;
+                    g_c6_updater.versions(slave, host);
+                    Serial.printf("Serial: C6 %lu.%lu.%lu, хост %lu.%lu.%lu — %s\n", (unsigned long)slave.major,
+                        (unsigned long)slave.minor, (unsigned long)slave.patch, (unsigned long)host.major,
+                        (unsigned long)host.minor, (unsigned long)host.patch,
+                        g_c6_updater.update_needed(slave, host) ? "версии расходятся" : "версии совпадают");
+                    if (g_c6_updater.update_needed(slave, host)) {
+                        Serial.println(
+                            "Serial: расходятся по major.minor — нужен образ "
+                            "https://espressif.github.io/arduino-esp32/hosted/esp32c6-v2.13.1.bin");
+                    }
+                    // Свободная внутренняя DMA-память — прямой признак того,
+                    // что предвыделение приёмного буфера включилось: славе
+                    // 2.13.1 сообщает хосту число TX-буферов, и хост забирает
+                    // их из этой же кучи на старте (Р-083).
+                    Serial.printf("Serial: внутренняя DMA-память свободна %u байт, минимум за сеанс %u\n",
+                        static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA)),
+                        static_cast<unsigned>(heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA)));
+                    break;
+                }
+                case serialcmd::Kind::C6Update: {
+                    const serialcmd::C6Args args = serialcmd::parse_c6(line, len);
+                    if (!args.valid || args.path == nullptr) {
+                        Serial.println(serialcmd::c6_help_text());
+                        break;
+                    }
+                    if (!args.confirmed) {
+                        // Прошивка сопроцессора — операция, после которой
+                        // Wi-Fi пропадает до перезагрузки, а при неудаче —
+                        // до перепрошивки проводом. Случайно набранная строка
+                        // этого делать не должна.
+                        Serial.println("Serial: без \"yes\" не пишу — добавьте yes, если это тот образ");
+                        break;
+                    }
+                    char c6_path[200];
+                    if (args.path_len >= sizeof(c6_path)) {
+                        Serial.println("Serial: путь слишком длинный");
+                        break;
+                    }
+                    memcpy(c6_path, args.path, args.path_len);
+                    c6_path[args.path_len] = '\0';
+                    if (!g_wifi.connected()) {
+                        // Wi-Fi нужен не для скачивания, а потому что по SDIO
+                        // он и поднят: без него нет драйвера, которому отдаём
+                        // образ.
+                        Serial.println("Serial: Wi-Fi не подключён — C6 недоступен");
+                        break;
+                    }
+
+                    Serial.printf("Serial: прошиваю C6 из %s\n", c6_path);
+                    hw::C6Report report;
+                    const bool ok = g_c6_updater.write(c6_path, c6_progress_to_serial, nullptr, report);
+                    Serial.printf("Serial: C6 — %s (%u из %u байт, sha256 %.16s…)\n", report.text,
+                        static_cast<unsigned>(report.written), static_cast<unsigned>(report.total), report.sha256);
+                    if (ok) Serial.println("Serial: перезагрузите плату — версия C6 проверяется при старте");
                     break;
                 }
                 case serialcmd::Kind::Key: {
