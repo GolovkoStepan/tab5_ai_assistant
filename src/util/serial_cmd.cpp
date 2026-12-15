@@ -2,6 +2,8 @@
 
 #include <string.h>
 
+#include "app_config.h"
+
 namespace serialcmd {
 namespace {
 
@@ -302,7 +304,8 @@ const char* help_text()
            "\"thread\" — распечатать тред; \"wifi off\"/\"wifi on\" — выключить и включить сеть; "
            "\"api <адрес>\" — подменить адрес API (проверка на своём сервере); "
            "\"tz <зона>\" — сменить таймзону, формат POSIX: \"tz YEKT-5\"; "
-           "\"screen <имя>\" — открыть экран: chat, threads, notes, wifi, api, help, diag, about, settings, ota; "
+           "\"screen <имя>\" — открыть экран: chat, threads, notes, wifi, api, help, diag, about, settings, ota, "
+           "reminders; "
            "\"dev <шаг>\" — шаг параметра: bright+1, timeout-1, layout, warn+1, crit-1, shut+1, tz+1, tts, vol+1, "
            "save; "
            "\"new\" — начать новый тред (то же, что Ctrl+N); "
@@ -538,6 +541,7 @@ Screen parse_screen(const char* name, size_t len)
     if (word_is(name, len, "about") || word_is(name, len, "о-программе")) return Screen::About;
     if (word_is(name, len, "settings") || word_is(name, len, "параметры")) return Screen::Settings;
     if (word_is(name, len, "ota") || word_is(name, len, "обновление")) return Screen::Ota;
+    if (word_is(name, len, "reminders") || word_is(name, len, "напоминания")) return Screen::Reminders;
     return Screen::None;
 }
 
@@ -671,6 +675,24 @@ const char* rm_help_text()
 {
     return "Serial: \"rm <файл> yes\" — удалить файл с карты (без \"yes\" откажет); "
            "config.json, /notes и /chats не удаляются никогда";
+}
+
+bool rm_is_protected(const char* path)
+{
+    if (path == nullptr || path[0] != '/') return false;
+
+    // Файл настроек защищён сам по себе, не целиком каталог.
+    if (word_is(path, strlen(path), cfg::kConfigPath)) return true;
+
+    // Директория защищена целиком, если путь равен ей или лежит внутри:
+    // граница — конец строки или `/`. Регистр не важен: на FAT32 `/NOTES/x`
+    // и `/notes/x` — один и тот же файл.
+    const char* const dirs[] = {cfg::kNotesDir, cfg::kChatsDir};
+    for (const char* dir : dirs) {
+        const size_t n = strlen(dir);
+        if (starts_with_ci(path, n, dir) && (path[n] == '\0' || path[n] == '/')) return true;
+    }
+    return false;
 }
 
 namespace {

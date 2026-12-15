@@ -171,9 +171,18 @@ bool need_query(tools::Context& ctx, const char* args, size_t args_len, char* ou
 {
     if (!tools::arg_string(args, args_len, "query", out, out_len)) {
         char msg[256];
-        snprintf(msg, sizeof(msg),
-            "в аргументах нет поля «query» или оно не строка. Пример: {\"query\": \"сброс фильтра "
-            "очистителя Xiaomi\"}");
+        // Слишком длинный запрос — это не «нет поля»: поисковик на такое всё
+        // равно отвечает хуже, и модель должна его сократить.
+        if (tools::arg_string_len(args, args_len, "query") >= out_len) {
+            snprintf(msg, sizeof(msg),
+                "запрос длиннее %u байт — сократи его до сути и повтори вызов: поисковик на длинную фразу отвечает "
+                "хуже.",
+                static_cast<unsigned>(out_len - 1));
+        } else {
+            snprintf(msg, sizeof(msg),
+                "в аргументах нет поля «query» или оно не строка. Пример: {\"query\": \"сброс фильтра "
+                "очистителя Xiaomi\"}");
+        }
         tools::set_error(ctx, msg);
         return false;
     }

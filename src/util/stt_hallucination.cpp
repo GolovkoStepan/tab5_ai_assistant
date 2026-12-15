@@ -42,6 +42,36 @@ const char* const kCreditPrefixes[] = {
     "переводчик",
 };
 
+/// Прощания, которые Whisper «дописывает» в хвост после настоящей речи.
+///
+/// Живая жалоба владельца 15.12.2026: «при диктовке голосом он всё равно
+/// придумывает, дописывает типа „пока“, хотя я это не произносил». На плате
+/// воспроизведено: на записи с громким щелчком в хвосте модель выдала отдельный
+/// сегмент «Пока!» (`avg_logprob −0,76`, `compression_ratio 0,53`). Это тот же
+/// класс, что титры: модель «закругляет» конец фразы, как в озвучке.
+///
+/// Правило узкое, чтобы не тронуть сказанное:
+///   * режется только хвост после другой речи (pos > 0);
+///   * слово в хвосте — ровно прощание целиком, а не его часть;
+///   * оно отделено от речи концом предложения (`.` `!` `?` `…`) или написано
+///     с заглавной буквы (второй сегмент модели);
+///   * «Пока» отдельной фразой — живое слово, его не трогаем, как и «Подожди
+///     пока» и «Пока, я перезвоню».
+///
+/// Так «Подожди пока» и «Пока, я перезвоню» остаются целиком, а
+/// «Какая погода в Москве? Пока!» превращается в «Какая погода в Москве».
+/// Без точки впереди «Включи свет пока» — живая фраза, где «пока» значит «на
+/// время»; срезать её нельзя: потерять сказанное хуже, чем оставить слово.
+const char* const kFarewells[] = {
+    "пока",
+    "пока пока",
+    "до встречи",
+    "до новых встреч",
+    "до свидания",
+    "всего доброго",
+    "всего хорошего",
+};
+
 /// Сколько байт хвоста просматривать: пометки короче 40 байт, 96 — с запасом
 /// на пунктуацию и пробелы.
 constexpr size_t kTailBytes = 96;
@@ -112,9 +142,16 @@ size_t trim_end_punct(const char* text, size_t len)
             --len;
             continue;
         }
-        const size_t pl = punct_len(text + (len >= 3 ? len - 3 : 0), len >= 3 ? 3 : len);
-        if (pl > 0 && pl <= len) {
-            len -= pl;
+        // Многобайтовая пунктуация в конце («…», «—», «–»).
+        if (len >= 3 && static_cast<uint8_t>(text[len - 3]) == 0xE2 && static_cast<uint8_t>(text[len - 2]) == 0x80) {
+            const uint8_t t = static_cast<uint8_t>(text[len - 1]);
+            if (t == 0xA6 || t == 0x94 || t == 0x93) {
+                len -= 3;
+                continue;
+            }
+        }
+        if (is_punct(text[len - 1])) {
+            --len;
             continue;
         }
         break;
@@ -239,6 +276,63 @@ bool is_stage_direction(const char* norm, size_t norm_len)
     return norm_len >= 3 && norm[0] == '*' && norm[norm_len - 1] == '*';
 }
 
+/// Нормализованный фрагмент — ровно одно прощание целиком.
+bool is_farewell(const char* norm, size_t norm_len)
+{
+    for (const char* word : kFarewells) {
+        if (strlen(word) == norm_len && memcmp(norm, word, norm_len) == 0) return true;
+    }
+    return false;
+}
+
+/// Заканчивается ли (после пробелов) фрагмент концом предложения.
+///
+/// Нужно для прощания в хвосте: «Какая погода? Пока!» — дописанное прощание,
+/// «Подожди пока» — живая речь, где перед «пока» нет границы предложения.
+/// Тире и запятая границей не считаются: «Пока, я перезвоню» — живая речь.
+bool ends_with_sentence_end(const char* s, size_t len)
+{
+    while (len > 0 && is_space(s[len - 1]))
+        --len;
+    if (len == 0) return false;
+    const char c = s[len - 1];
+    if (c == '.' || c == '!' || c == '?') return true;
+    if (len >= 3 && static_cast<uint8_t>(s[len - 3]) == 0xE2 && static_cast<uint8_t>(s[len - 2]) == 0x80 &&
+        static_cast<uint8_t>(s[len - 1]) == 0xA6) {
+        return true;  // многоточие «…»
+    }
+    return false;
+}
+
+/// Начинается ли фрагмент (после пробелов) с заглавной буквы — латиница или
+/// кириллица.
+bool starts_uppercase(const char* s, size_t len)
+{
+    size_t i = 0;
+    while (i < len && is_space(s[i]))
+        ++i;
+    if (i >= len) return false;
+    const uint8_t c = static_cast<uint8_t>(s[i]);
+    if (c >= 'A' && c <= 'Z') return true;
+    if (c != 0xD0 || i + 1 >= len) return false;
+    const uint8_t b = static_cast<uint8_t>(s[i + 1]);
+    // Кириллица: А..Я — D0 90..AF, Ё — D0 81. Строчные — D0 B0..BF и D1 ..
+    return b == 0x81 || (b >= 0x90 && b <= 0xAF);
+}
+
+/// Дописанное Whisper прощание в хвосте, которое можно снять.
+///
+/// Признаки: после речи (pos > 0), фрагмент — ровно прощание целиком, и он
+/// отделён от речи либо концом предложения («Погода? Пока!»), либо написан с
+/// заглавной буквы («ДИНАМИЧНАЯ МУЗЫКА Пока!» — второй сегмент модели).
+/// «Включи свет пока» и «Какая погода в Москве пока» под это не подпадают:
+/// там «пока» строчное и без пунктуации — живая речь.
+bool is_appended_farewell(const char* text, size_t pos, size_t len, const char* norm, size_t norm_len)
+{
+    if (pos == 0 || !is_farewell(norm, norm_len)) return false;
+    return ends_with_sentence_end(text, pos) || starts_uppercase(text + pos, len - pos);
+}
+
 /// Любая известная пометка: титр, титры с именем или ремарка в звёздочках.
 bool is_marker(const char* norm, size_t norm_len)
 {
@@ -300,6 +394,13 @@ size_t tail_removed(char* text, size_t len)
         char norm[kNormCap];
         const size_t norm_len = normalize(text + pos, len - pos, norm, sizeof(norm));
         if (is_marker(norm, norm_len)) {
+            cut = pos;
+            break;
+        }
+        // Дописанное прощание — тот же класс, что титры, но только после речи
+        // и отделённое от неё: «Пока» само по себе или «Включи свет пока» —
+        // живая речь, и терять её нельзя.
+        if (is_appended_farewell(text, pos, len, norm, norm_len)) {
             cut = pos;
             break;
         }

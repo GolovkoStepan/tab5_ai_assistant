@@ -37,6 +37,7 @@ public:
         DeviceSettings,
         Wifi,
         Diagnostic,
+        Reminders,
         Ota,
         About,
     };

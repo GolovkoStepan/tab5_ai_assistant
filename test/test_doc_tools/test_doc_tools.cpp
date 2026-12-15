@@ -241,6 +241,11 @@ void test_registry_builds_valid_json()
     for (JsonObjectConst item : arr) {
         TEST_ASSERT_EQUAL_STRING("function", item["type"] | "");
         TEST_ASSERT_TRUE((item["function"]["name"] | "")[0] != '\0');
+        // Внешняя обёртка ровно одна. Двойное вложение `function.function`
+        // уже случалось: схемы напоминаний были записаны целым объектом с
+        // обёрткой, сервер отвечал 400, и чат молчал на любой вопрос
+        // (Р-085, 14.12.2026). Схема — только тело функции.
+        TEST_ASSERT_TRUE(item["function"]["function"].isNull());
     }
 }
 
@@ -454,6 +459,30 @@ void test_write_doc_requires_content()
     TEST_ASSERT_NOT_NULL(strstr(f.out, "«content»"));
 }
 
+/// Тело больше буфера — это не «нет поля». Модель должна разбить запись, а не
+/// искать ошибку в верных аргументах («content» в них есть).
+void test_write_doc_content_too_long()
+{
+    Fixture f;
+
+    // 4200 байт латиницы при буфере 4096.
+    static char big[4200];
+    memset(big, 'a', sizeof(big) - 1);
+    big[sizeof(big) - 1] = '\0';
+
+    char args[4400];
+    snprintf(args, sizeof(args), "{\"path\": \"home/x.md\", \"title\": \"Тест\", \"content\": \"%s\"}", big);
+
+    TEST_ASSERT_FALSE(f.call("write_doc", args));
+    TEST_ASSERT_NOT_NULL(strstr(f.out, "длиннее"));
+    TEST_ASSERT_NOT_NULL(strstr(f.out, "разбей"));
+    // Хвост целиком: в буфере на 192 байта он отрезался, а начало читалось
+    // как законченная фраза.
+    TEST_ASSERT_NOT_NULL(strstr(f.out, "потом дописывай остальное."));
+    TEST_ASSERT_NULL(strstr(f.out, "нет поля"));
+    TEST_ASSERT_NULL(f.store.find("home/x.md"));
+}
+
 void test_write_doc_update_keeps_omitted_fields()
 {
     // Модель, дописывая абзац, обычно присылает только path, title и content.
@@ -602,6 +631,7 @@ int main(int, char**)
     RUN_TEST(test_write_doc_update_keeps_omitted_fields);
     RUN_TEST(test_write_doc_passes_optional_fields);
     RUN_TEST(test_write_doc_reports_storage_error);
+    RUN_TEST(test_write_doc_content_too_long);
 
     RUN_TEST(test_delete_doc_asks_confirmation_first);
     RUN_TEST(test_delete_doc_removes_after_confirmation);

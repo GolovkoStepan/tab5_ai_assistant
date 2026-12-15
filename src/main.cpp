@@ -34,6 +34,7 @@
 #include "hw/ota.h"
 #include "hw/ota_verify.h"
 #include "hw/release_client.h"
+#include "hw/reminder_store.h"
 #include "hw/settings_store.h"
 #include "hw/speech_client.h"
 #include "hw/wifi.h"
@@ -45,6 +46,7 @@
 #include "ui/help_screen.h"
 #include "ui/notes_screen.h"
 #include "ui/ota_screen.h"
+#include "ui/reminders_screen.h"
 #include "ui/softkeyboard.h"
 #include "ui/splash.h"
 #include "ui/threads_screen.h"
@@ -68,6 +70,9 @@ hw::WifiManager g_wifi;
 hw::ApiClient g_api;
 hw::ChatStore g_chat_store;
 hw::DocStore g_doc_store;
+/// Напоминания на карте (/reminders.json). Живут отдельно от настроек: это
+/// данные человека, а не параметры устройства.
+hw::ReminderStore g_reminder_store;
 hw::AudioIn g_mic;
 hw::AudioOut g_speaker;
 hw::SpeechClient g_speech;
@@ -80,6 +85,7 @@ ui::NotesScreen g_notes_screen;
 ui::HelpScreen g_help_screen;
 ui::AboutScreen g_about_screen;
 ui::OtaScreen g_ota_screen;
+ui::RemindersScreen g_reminders_screen;
 hw::OtaVerify g_ota_verify;
 hw::OtaUpdater g_ota_updater;
 /// Прошивка сопроцессора C6: без неё расхождение версий роняет запись OTA
@@ -141,6 +147,7 @@ enum class Screen : uint8_t {
     Help,
     About,
     Ota,
+    Reminders,
 };
 Screen g_screen = Screen::Chat;
 
@@ -729,6 +736,7 @@ void force_redraw_screen()
     case Screen::About: g_about_screen.force_redraw(); break;
     case Screen::Help: g_help_screen.force_redraw(); break;
     case Screen::Ota: g_ota_screen.invalidate(); break;
+    case Screen::Reminders: g_reminders_screen.force_redraw(); break;
     // У диагностики нет ни полей ввода, ни кнопок — только полоса внизу, и та
     // живёт отдельно (см. switch_screen). Перерисовывать ей нечего: букв нет.
     case Screen::Diagnostic: drawAll(); break;
@@ -822,6 +830,7 @@ void switch_screen(Screen next)
         apply_device_settings();
         break;
     }
+    case Screen::Reminders: g_reminders_screen.onExit(); break;
     case Screen::Help: break;
     case Screen::Diagnostic: break;
     case Screen::About: break;
@@ -850,6 +859,11 @@ void switch_screen(Screen next)
     case Screen::Wifi: g_wifi_screen.onEnter(); break;
     case Screen::ApiSettings: g_api_screen.onEnter(); break;
     case Screen::DeviceSettings: g_device_screen.onEnter(); break;
+    case Screen::Reminders:
+        // Список перечитывается при каждом входе: напоминание могло появиться
+        // от агента, пока экран был закрыт.
+        g_reminders_screen.onEnter();
+        break;
     // Помощь возвращает туда, откуда её открыли: Esc из меню, открытого в
     // архиве, должен вернуть в архив, а не в чат. Это делает main, а не экран:
     // экран не знает, кто его позвал.
@@ -1317,18 +1331,6 @@ ui::OtaScreen::View build_ota_view()
 /// флеш потребовала бы держать открытыми источник, `Update` и состояние между
 /// кадрами, то есть намного больше кода и памяти, чем стоит удобство. Экран
 /// показывает прогресс до и после, но кадры между порциями не рисуются.
-/// Лежит ли путь внутри каталога `dir` (с границей сегмента).
-///
-/// Простое `strncmp` запретило бы `/notes2` вместе с `/notes`: совпал бы
-/// префикс, а это другой файл. Граница — конец строки или `/` сразу после
-/// каталога. Нужно для `rm`: архив и настройки не удаляются никогда.
-bool starts_with_dir(const char* path, const char* dir)
-{
-    const size_t n = strlen(dir);
-    if (strncmp(path, dir, n) != 0) return false;
-    return path[n] == '\0' || path[n] == '/';
-}
-
 /// Печать прогресса записи по Serial.
 ///
 /// Каждые 5 % вместо каждой порции: 4 КБ — это ~700 сообщений на образ
@@ -2157,7 +2159,22 @@ void setup()
     const bool notes_ok = g_doc_store.begin();
     logLine("Архив: %s", notes_ok ? "готов" : "недоступен (SD?)");
 
+    // Напоминания. Без карты они не сохранятся, поэтому экран говорит это
+    // словами, а инструменты агента отвечают модели «недоступны» — обещать
+    // «поставил» без файла нельзя.
+    const bool reminders_ok = g_reminder_store.begin();
+    if (!reminders_ok) {
+        logLine("Напоминания: %s", g_reminder_store.card_ok() ? "файл не разобран" : "недоступны (SD?)");
+    } else {
+        logLine("Напоминания: прочитаны");
+    }
+
     g_chat_screen.init(g_api, g_chat_store, g_settings, g_wifi, g_doc_store, g_mic, g_speaker, g_speech);
+    // Баннер «пора» и инструменты set_reminder: указатель, а не копия —
+    // экран напоминаний и агент правят одно и то же хранилище. Указатель
+    // передаётся всегда, даже если файл не разобран: `ready()` проверяется в
+    // каждом вызове, и агент скажет причину, а не пообещает сохранить.
+    g_chat_screen.set_reminders(&g_reminder_store);
     g_api_screen.init(g_settings, g_wifi);
     g_device_screen.init(g_settings);
     g_threads_screen.init(g_chat_store);
@@ -2165,6 +2182,7 @@ void setup()
     // поднялся: ready() проверяется внутри, и экран покажет причину, а не
     // пустоту вместо неё.
     g_notes_screen.init(g_doc_store, g_settings);
+    g_reminders_screen.init(g_reminder_store);
     g_help_screen.init();
 
     // Компактная строка состояния: подробности остались в Serial.
@@ -2417,6 +2435,7 @@ void poll_serial_command()
                         switch_screen(Screen::Help);
                         break;
                     case serialcmd::Screen::Diag: switch_screen(Screen::Diagnostic); break;
+                    case serialcmd::Screen::Reminders: switch_screen(Screen::Reminders); break;
                     case serialcmd::Screen::About:
                         // Та же оговорка: `screen about` на самом экране
                         // «О программе» не должен делать возврат в него же.
@@ -2673,12 +2692,9 @@ void poll_serial_command()
                     // Служебные файлы не удаляются НИКОГДА — даже с `yes`.
                     // «Введите yes» не защищает: человек может подтвердить не
                     // глядя, а цена — настройки или весь архив с тредами.
-                    // Сравнение по префиксу с границей, чтобы `/notes2` не
-                    // попал под запрет `/notes`.
-                    const bool is_config = strcmp(rm_path, cfg::kConfigPath) == 0;
-                    const bool in_notes = starts_with_dir(rm_path, cfg::kNotesDir);
-                    const bool in_chats = starts_with_dir(rm_path, cfg::kChatsDir);
-                    if (is_config || in_notes || in_chats) {
+                    // Проверка в чистой функции: без учёта регистра (FAT32) и с
+                    // границей сегмента, чтобы `/notes2` не попал под `/notes`.
+                    if (serialcmd::rm_is_protected(rm_path)) {
                         Serial.printf("Serial: %s не удаляю — это настройки, архив или треды\n", rm_path);
                         break;
                     }
@@ -3181,7 +3197,8 @@ void loop()
                              strcmp(ev.utf8, "o") == 0 || strcmp(ev.utf8, "щ") == 0 || strcmp(ev.utf8, "d") == 0 ||
                              strcmp(ev.utf8, "в") == 0 || strcmp(ev.utf8, "m") == 0 || strcmp(ev.utf8, "ь") == 0 ||
                              strcmp(ev.utf8, "i") == 0 || strcmp(ev.utf8, "ш") == 0 || strcmp(ev.utf8, "g") == 0 ||
-                             strcmp(ev.utf8, "п") == 0 || strcmp(ev.utf8, "u") == 0 || strcmp(ev.utf8, "г") == 0;
+                             strcmp(ev.utf8, "п") == 0 || strcmp(ev.utf8, "u") == 0 || strcmp(ev.utf8, "г") == 0 ||
+                             strcmp(ev.utf8, "b") == 0 || strcmp(ev.utf8, "и") == 0;
             if (nav && g_screen == Screen::Notes && g_notes_screen.has_unsaved_edits()) {
                 g_notes_screen.notice("Есть несохранённые правки — Ctrl+S сохранить · Esc выйти");
                 continue;
@@ -3207,6 +3224,15 @@ void loop()
             }
             if (strcmp(ev.utf8, "d") == 0 || strcmp(ev.utf8, "в") == 0) {
                 switch_screen(g_screen == Screen::Diagnostic ? Screen::Chat : Screen::Diagnostic);
+                continue;
+            }
+            // Ctrl+B — напоминания. «и» — та же клавиша в ЙЦУКЕН. «B» от bell:
+            // напоминание и есть звонок, только беззвучный.
+            //
+            // Клавиша глобальная, как Ctrl+T и Ctrl+O: список нужен и из чата,
+            // и из архива, а искать её в меню каждый раз — дольше, чем нажать.
+            if (strcmp(ev.utf8, "b") == 0 || strcmp(ev.utf8, "и") == 0) {
+                switch_screen(g_screen == Screen::Reminders ? Screen::Chat : Screen::Reminders);
                 continue;
             }
             // Ctrl+G — параметры устройства (Р-049). «п» — та же клавиша в
@@ -3332,6 +3358,10 @@ void loop()
             if (want_close) switch_screen(Screen::Chat);
             continue;
         }
+        if (g_screen == Screen::Reminders) {
+            if (g_reminders_screen.onKey(ev)) switch_screen(Screen::Chat);
+            continue;
+        }
 
         // Ctrl+L - сбросить покрытие, чтобы пройти заново (диагностика).
         if (ev.ctrl && ev.type == hw::KeyEvent::Type::Char && strcmp(ev.utf8, "l") == 0) {
@@ -3379,6 +3409,7 @@ void loop()
     g_chat_screen.tick();
     g_api_screen.tick();
     g_device_screen.tick();
+    g_reminders_screen.tick();
     hw::clock_sync::tick(g_wifi.connected());
     update_power();
     update_power_guard();
@@ -3512,6 +3543,15 @@ void loop()
         return;
     }
 
+    if (g_screen == Screen::Reminders) {
+        g_reminders_screen.tick();
+        if (td.wasReleased()) g_reminders_screen.onTouch(td.x, td.y);
+        if (g_reminders_screen.dirty()) g_reminders_screen.draw();
+        draw_soft_panel();
+        delay(10);
+        return;
+    }
+
     if (g_screen == Screen::About) {
         // На экране нет кнопок: касание работает только как «назад» по нижней
         // полосе, а всё остальное проглатывается. Возврат — туда, откуда
@@ -3557,6 +3597,7 @@ void loop()
             case ui::HelpScreen::Target::DeviceSettings: switch_screen(Screen::DeviceSettings); break;
             case ui::HelpScreen::Target::Wifi: switch_screen(Screen::Wifi); break;
             case ui::HelpScreen::Target::Diagnostic: switch_screen(Screen::Diagnostic); break;
+            case ui::HelpScreen::Target::Reminders: switch_screen(Screen::Reminders); break;
             case ui::HelpScreen::Target::Ota:
                 // Из меню возврат — в меню: Esc с экрана обновления вернёт
                 // туда, откуда его открыли, как у «О программе».

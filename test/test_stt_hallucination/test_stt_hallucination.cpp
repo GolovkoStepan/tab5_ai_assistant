@@ -125,6 +125,31 @@ void test_stage_direction_inside_speech_kept()
     TEST_ASSERT_EQUAL_STRING("Включи свет *пауза* потом выключи", cleaned("Включи свет *пауза* потом выключи"));
 }
 
+/// Дописанное прощание в хвосте после речи снимается. Живой прогон
+/// 15.12.2026: на записи с громким щелчком в хвосте Whisper вернул
+/// «ДИНАМИЧНАЯ МУЗЫКА  Пока!» — вторым сегментом «Пока!».
+void test_farewell_tail_removed()
+{
+    TEST_ASSERT_EQUAL_STRING("ДИНАМИЧНАЯ МУЗЫКА", cleaned("ДИНАМИЧНАЯ МУЗЫКА  Пока!"));
+    TEST_ASSERT_EQUAL_STRING("Какая погода в Москве", cleaned("Какая погода в Москве? Пока!"));
+    TEST_ASSERT_EQUAL_STRING("Включи свет", cleaned("Включи свет. Пока"));
+    TEST_ASSERT_EQUAL_STRING("Включи свет", cleaned("Включи свет… До встречи!"));
+    TEST_ASSERT_EQUAL_STRING("Включи свет", cleaned("Включи свет. Пока пока."));
+    TEST_ASSERT_EQUAL_STRING("Включи свет", cleaned("Включи свет! Спасибо за просмотр. Пока!"));
+}
+
+/// Живое «пока» не трогаем: отдельной фразой, внутри предложения и в начале.
+void test_farewell_real_speech_kept()
+{
+    TEST_ASSERT_EQUAL_STRING("Пока", cleaned("Пока"));
+    TEST_ASSERT_EQUAL_STRING("Пока!", cleaned("Пока!"));
+    TEST_ASSERT_EQUAL_STRING("Подожди пока", cleaned("Подожди пока"));
+    TEST_ASSERT_EQUAL_STRING("Пока, я перезвоню", cleaned("Пока, я перезвоню"));
+    TEST_ASSERT_EQUAL_STRING("До свидания, скажи пока погода", cleaned("До свидания, скажи пока погода"));
+    TEST_ASSERT_EQUAL_STRING("Включи свет пока", cleaned("Включи свет пока"));
+    TEST_ASSERT_EQUAL_STRING("Какая погода в Москве пока", cleaned("Какая погода в Москве пока"));
+}
+
 /// Обычный текст без пометок не меняется вообще.
 void test_clean_text_untouched()
 {
@@ -176,6 +201,8 @@ int main(int, char**)
     RUN_TEST(test_subtitle_credits_removed);
     RUN_TEST(test_two_captions_in_a_row);
     RUN_TEST(test_real_speech_kept);
+    RUN_TEST(test_farewell_tail_removed);
+    RUN_TEST(test_farewell_real_speech_kept);
     RUN_TEST(test_clean_text_untouched);
     RUN_TEST(test_caption_at_head_removed);
     RUN_TEST(test_head_without_sentence_end_kept);

@@ -326,6 +326,13 @@ void test_screen_names()
 
     // Лишние пробелы не мешают: имя разбирается как слово.
     TEST_ASSERT_EQUAL(static_cast<int>(serialcmd::Screen::Wifi), static_cast<int>(parse_screen_cmd("screen   wifi")));
+
+    // Напоминания: единственный экран, до которого иначе только Ctrl+B, а
+    // приёмочный прогон по Serial клавиш не нажимает.
+    TEST_ASSERT_EQUAL(
+        static_cast<int>(serialcmd::Screen::Reminders), static_cast<int>(parse_screen_cmd("screen reminders")));
+    TEST_ASSERT_EQUAL(
+        static_cast<int>(serialcmd::Screen::Reminders), static_cast<int>(parse_screen_cmd("screen напоминания")));
 }
 
 /// `screen` без имени и с незнакомым именем — подсказка, а не молчаливый
@@ -389,6 +396,18 @@ void test_screen_settings()
         static_cast<int>(serialcmd::parse_screen("параметры", strlen("параметры"))));
     TEST_ASSERT_EQUAL(static_cast<int>(serialcmd::Screen::None),
         static_cast<int>(serialcmd::parse_screen("settingsx", strlen("settingsx"))));
+}
+
+/// `screen reminders` — не начало другого слова: `remindersx` это опечатка, и
+/// молча открывать чат нельзя.
+void test_screen_reminders()
+{
+    TEST_ASSERT_EQUAL(static_cast<int>(serialcmd::Screen::Reminders),
+        static_cast<int>(serialcmd::parse_screen("reminders", strlen("reminders"))));
+    TEST_ASSERT_EQUAL(static_cast<int>(serialcmd::Screen::Reminders),
+        static_cast<int>(serialcmd::parse_screen("напоминания", strlen("напоминания"))));
+    TEST_ASSERT_EQUAL(static_cast<int>(serialcmd::Screen::None),
+        static_cast<int>(serialcmd::parse_screen("remindersx", strlen("remindersx"))));
 }
 
 /// `dev <шаг>` — то же, что стрелки на экране параметров.
@@ -1250,6 +1269,31 @@ void test_help_mentions_rm()
     TEST_ASSERT_NOT_NULL(strstr(serialcmd::rm_help_text(), "yes"));
 }
 
+/// Защита служебного не зависит от регистра: FAT32 регистронезависима, и
+/// `/NOTES/inbox/x` — тот же файл, что `/notes/inbox/x`. Этот обход сработал
+/// на плате 15.12.2026: `.sha256` в `/notes` удалился, хотя обещано, что
+/// `/notes` не удаляется никогда.
+void test_rm_protected_case_insensitive()
+{
+    TEST_ASSERT_TRUE(serialcmd::rm_is_protected("/config.json"));
+    TEST_ASSERT_TRUE(serialcmd::rm_is_protected("/Config.JSON"));
+    TEST_ASSERT_TRUE(serialcmd::rm_is_protected("/notes"));
+    TEST_ASSERT_TRUE(serialcmd::rm_is_protected("/NOTES"));
+    TEST_ASSERT_TRUE(serialcmd::rm_is_protected("/NOTES/inbox/test_scroll.md.sha256"));
+    TEST_ASSERT_TRUE(serialcmd::rm_is_protected("/Notes/a/b/c.md"));
+    TEST_ASSERT_TRUE(serialcmd::rm_is_protected("/chats"));
+    TEST_ASSERT_TRUE(serialcmd::rm_is_protected("/CHATS/chat-1.jsonl"));
+
+    // Граница каталога и обычные файлы: не защищены.
+    TEST_ASSERT_FALSE(serialcmd::rm_is_protected("/notes2/x.md"));
+    TEST_ASSERT_FALSE(serialcmd::rm_is_protected("/chats2/x"));
+    TEST_ASSERT_FALSE(serialcmd::rm_is_protected("/config.json.bak"));
+    TEST_ASSERT_FALSE(serialcmd::rm_is_protected("/firmware.bin"));
+    TEST_ASSERT_FALSE(serialcmd::rm_is_protected("/esp32c6.bin"));
+    TEST_ASSERT_FALSE(serialcmd::rm_is_protected(nullptr));
+    TEST_ASSERT_FALSE(serialcmd::rm_is_protected("config.json"));
+}
+
 int main(int, char**)
 {
     UNITY_BEGIN();
@@ -1288,6 +1332,7 @@ int main(int, char**)
     RUN_TEST(test_parse_new_thread);
     RUN_TEST(test_parse_save_answer);
     RUN_TEST(test_screen_settings);
+    RUN_TEST(test_screen_reminders);
     RUN_TEST(test_parse_dev_step);
     RUN_TEST(test_ota_status);
     RUN_TEST(test_ota_check);
@@ -1351,5 +1396,6 @@ int main(int, char**)
     RUN_TEST(test_rm_rejects_garbage);
     RUN_TEST(test_rm_prefix_word_is_a_question);
     RUN_TEST(test_help_mentions_rm);
+    RUN_TEST(test_rm_protected_case_insensitive);
     return UNITY_END();
 }

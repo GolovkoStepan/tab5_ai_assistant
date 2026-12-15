@@ -1362,17 +1362,19 @@ bool NotesScreen::shift_text(int dy)
     _drawn_caret_row = -1;
     _drawn_caret_col = -1;
 
-    if (shift > 0) {
-        // Окно уехало вниз (листаем к началу): вверху открылась полоса.
-        M5.Display.copyRect(0, kTextY + shift, M5.Display.width(), area_h - shift, 0, kTextY);
-        for (int i = 0; i < dy; ++i)
+    if (dy > 0) {
+        // Окно ушло дальше по тексту: изображение уезжает ВВЕРХ, снизу
+        // открываются строки, которых раньше в окне не было.
+        M5.Display.copyRect(0, kTextY, M5.Display.width(), area_h - shift, 0, kTextY + shift);
+        for (int i = text_rows() - dy; i < text_rows(); ++i)
             draw_text_row(_scroll + i);
     } else {
+        const int rows_back = -dy;
         const int d = -shift;
-        // Окно уехало вверх (листаем к концу): полоса открылась внизу.
-        M5.Display.copyRect(0, kTextY, M5.Display.width(), area_h - d, 0, kTextY + d);
-        // `dy` отрицателен: открылись строки с `text_rows() + dy` до последней.
-        for (int i = text_rows() + dy; i < text_rows(); ++i)
+        // Окно ушло назад, к началу: изображение уезжает ВНИЗ, сверху
+        // открываются новые строки.
+        M5.Display.copyRect(0, kTextY + d, M5.Display.width(), area_h - d, 0, kTextY);
+        for (int i = 0; i < rows_back; ++i)
             draw_text_row(_scroll + i);
     }
 

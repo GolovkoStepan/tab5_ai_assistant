@@ -146,6 +146,20 @@ bool arg_string(const char* args_json, size_t args_len, const char* key, char* o
     return true;
 }
 
+size_t arg_string_len(const char* args_json, size_t args_len, const char* key)
+{
+    if (args_json == nullptr || key == nullptr) return 0;
+
+    JsonDocument doc;
+    if (deserializeJson(doc, args_json, args_len)) return 0;
+
+    JsonVariantConst v = doc[key];
+    if (!v.is<const char*>()) return 0;
+
+    const char* s = v.as<const char*>();
+    return s == nullptr ? 0 : strlen(s);
+}
+
 int arg_int(const char* args_json, size_t args_len, const char* key, int fallback)
 {
     if (args_json == nullptr || key == nullptr) return fallback;

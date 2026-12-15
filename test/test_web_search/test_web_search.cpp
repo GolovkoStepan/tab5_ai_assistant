@@ -349,6 +349,12 @@ void test_registry_skips_named_tool()
     TEST_ASSERT_TRUE(reg.build_tools_json(all, sizeof(all)));
     TEST_ASSERT_NOT_NULL(strstr(all, "web_search"));
 
+    // Обёртка ровно одна: `Registry` добавляет `{"type":"function","function":…}`
+    // сам, поэтому в самой схеме её быть не должно. Двойное вложение ломало
+    // запрос целиком (Р-085), а по этой строке видно, что схема поиска — как
+    // схемы архива, а не как первые схемы напоминаний.
+    TEST_ASSERT_NULL(strstr(all, "\"function\": {\"type\": \"function\""));
+
     char without[4096];
     TEST_ASSERT_TRUE(reg.build_tools_json(without, sizeof(without), "web_search"));
 

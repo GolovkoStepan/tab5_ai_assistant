@@ -28,6 +28,7 @@
 #include "util/format.h"
 #include "util/markdown.h"
 #include "util/offline.h"
+#include "util/reminder_tools.h"
 #include "util/status_line.h"
 #include "util/tts_text.h"
 #include "util/wav.h"
@@ -90,7 +91,11 @@ constexpr size_t kHistoryBudgetBytes = 48 * 1024;
 /// местом, а рамкой-«квадратом» (IFont::drawCharDummy), поэтому ответ модели с
 /// эмодзи выглядит на плате как «☐☐☐». Убрать квадраты на стороне прошивки
 /// нельзя: рисовать эмодзи нечем, нужен растровый шрифт с картинками.
-constexpr const char* kSystemPrompt =
+/// Массив, а не `const char*`: `sizeof` от указателя — 8 байт, и проверка
+/// длины в `system_prompt()` стала бы фикцией (она и была ею, пока константа
+/// объявлялась указателем). Имя массива распадается в указатель там, где нужна
+/// строка, поэтому вызовы не меняются.
+constexpr char kSystemPrompt[] =
     "Ты — карманный ИИ-помощник на устройстве M5Stack TAB5 с небольшим экраном. "
     "Отвечай по-русски, кратко и по делу. Инструкции давай нумерованными шагами. "
     "Не выдумывай факты: если не уверен — прямо скажи об этом. "
@@ -109,7 +114,40 @@ constexpr const char* kSystemPrompt =
     "search_docs, write_doc, delete_doc). Перед ответом на вопрос про бытовую технику, "
     "настройки приборов или инструкции сначала поищи в архиве: возможно, ответ там уже "
     "есть. Когда находишь решение, которое стоит запомнить, сохраняй его через write_doc: "
-    "заголовок по-русски, путь ASCII-слагом латиницей. Не удаляй документы без просьбы.";
+    "заголовок по-русски, путь ASCII-слагом латиницей. Не удаляй документы без просьбы. "
+    // Напоминания: модель ставит их инструментом, и от неё зависит, на какой
+    // срок. Границы названы прямо: устройство показывает баннер, только когда
+    // включено, и само никому не пишет — иначе модель обещает позвонить.
+    "Ты умеешь ставить напоминания инструментом set_reminder: срок — день или день со временем, "
+    "например «2026-03-15» (на весь день) или «2026-03-15T14:30» (в эту минуту). Считай срок сам от "
+    "текущего момента, названного ниже: «через 2 минуты» — это сегодняшняя дата со временем. "
+    "Срок в прошлом не принимается — в этом случае посчитай заново. Напоминание показывает баннер "
+    "на экране устройства, но только когда оно включено; устройство не может написать, позвонить "
+    "или разбудить человека. Если просят «сообщить, когда сработает» — скажи, что напоминание "
+    "появится баннером, когда человек откроет чат. "
+    // Удаление: без отдельного инструмента модель на просьбу «убери напоминание» либо
+    // отказывала, либо звала complete_reminder, и запись оставалась в выполненных.
+    "Удалить напоминание совсем (а не отметить выполненным) можно инструментом delete_reminder.";
+
+/// Наибольшая длина строки времени от `now_iso()`: «2026-12-14T09:31:00+05:00»
+/// и завершающий ноль. Нужна `static_assert`-у в `system_prompt()`: длину,
+/// которую вернут часы, на этапе компиляции не узнать, поэтому берётся верхняя
+/// граница формата.
+constexpr size_t kIsoTimeMaxBytes = 26;
+
+/// Что стоит перед датой и после неё в системной инструкции.
+///
+/// Отдельные строки, а не одна склейка в `snprintf`: длина проверяется
+/// `static_assert`-ом, и для этого части должны быть видны по отдельности.
+constexpr char kPromptPrefix[] = " Сейчас на устройстве ";
+constexpr char kPromptWithDate[] =
+    " (местное время). От этого момента считай срок напоминания: «через 2 минуты» — "
+    "сегодняшняя дата и время плюс две минуты.";
+
+/// Приписка, когда часы ещё не выставлены: выдуманная дата хуже вопроса.
+constexpr char kPromptNoDate[] =
+    " Дата и время устройства сейчас неизвестны: если человек просит напоминание, "
+    "попроси назвать срок словами (например, «15 марта» или «через два дня») и не считай его сам.";
 
 constexpr uint16_t kColorUser = TFT_CYAN;
 constexpr uint16_t kColorAssistant = 0x07E0;  // зелёный
@@ -363,6 +401,13 @@ void ChatScreen::init(hw::ApiClient& api, hw::ChatStore& store, hw::SettingsStor
     if (_voice_text == nullptr) _voice_text = static_cast<char*>(malloc(kVoiceTextCap));
     if (_voice_text != nullptr) _voice_text[0] = '\0';
 
+    // Системная инструкция с датой: 3,3 КБ — тоже в PSRAM. Во внутренней RAM
+    // этот буфер отбирал у TLS и SDIO то, без чего запись голоса спорадически
+    // падает на отправке тела (см. system_prompt()).
+    _system_prompt = static_cast<char*>(heap_caps_malloc(kSystemPromptCap, MALLOC_CAP_SPIRAM));
+    if (_system_prompt == nullptr) _system_prompt = static_cast<char*>(malloc(kSystemPromptCap));
+    if (_system_prompt != nullptr) _system_prompt[0] = '\0';
+
     // Слот истории вмещает ровно то, что влезает в поле ввода: иначе длинный
     // вопрос молча не запоминался бы, а человек не понял бы, почему Alt+↑ его
     // не вернул.
@@ -370,6 +415,10 @@ void ChatScreen::init(hw::ApiClient& api, hw::ChatStore& store, hw::SettingsStor
 
     doctools::register_all(_tools);
     wsearch::register_tool(_tools);
+    // Напоминания: поставить, посмотреть, отметить сделанным, удалить. Без сети они
+    // честно отвечают «недоступны» — хранилище проверяется в каждом вызове, а
+    // не здесь: карту могли вынуть посреди сеанса.
+    remindtools::register_all(_tools);
     if (_tools_json != nullptr) {
         // Учитываем настройку сразу: если поиск выключен в config.json, при
         // загрузке схема не должна содержать `web_search` — иначе модель звала
@@ -1712,7 +1761,7 @@ size_t ChatScreen::build_body()
 
         size_t n = 0;
         g_out[n].role = api::Role::System;
-        g_out[n].content = kSystemPrompt;
+        g_out[n].content = system_prompt();
         g_out[n].tool_call_id = nullptr;
         g_out[n].name = nullptr;
         g_out[n].tool_calls_json = nullptr;
@@ -1744,6 +1793,39 @@ size_t ChatScreen::build_body()
     // Не влезло даже с вдвое ужатой историей трижды: причина не в объёме
     // истории (схемы инструментов, огромный системный промпт или битый текст).
     return 0;
+}
+
+const char* ChatScreen::system_prompt()
+{
+    // Длина проверяется на этапе компиляции. Обрезка хвоста инструкции читается
+    // как конец фразы (так «не для обновления с устройства» превратилось в
+    // «не для обновления с устро»), поэтому правка текста или формата даты
+    // должна ломать сборку, а не поведение.
+    // Проверяются оба варианта, а не больший на глаз: правка любой из приписок
+    // должна ломать сборку. Сколько байт у них сейчас — считать не нужно:
+    // `static_assert` и есть эта арифметика, а число в комментарии устаревает
+    // при первой же правке текста.
+    static_assert(sizeof(kSystemPrompt) + sizeof(kPromptNoDate) <= kSystemPromptCap,
+        "системная инструкция без даты не влезает в kSystemPromptCap — увеличьте буфер");
+    static_assert(
+        sizeof(kSystemPrompt) + sizeof(kPromptPrefix) + kIsoTimeMaxBytes + sizeof(kPromptWithDate) <= kSystemPromptCap,
+        "системная инструкция с датой не влезает в kSystemPromptCap — увеличьте буфер");
+
+    // Если PSRAM и куча не дали даже 3,3 КБ, кормим модели константу без даты:
+    // это хуже (модель попросит срок словами), но не падение.
+    if (_system_prompt == nullptr) return kSystemPrompt;
+
+    char ts[kIsoTimeMaxBytes];
+    now_iso(ts, sizeof(ts));
+    if (ts[0] == '\0') {
+        // Часы не выставлены: врать про дату нельзя — модель поставила бы
+        // напоминание не на тот день. Говорим об этом прямо, и пусть спросит.
+        snprintf(_system_prompt, kSystemPromptCap, "%s%s", kSystemPrompt, kPromptNoDate);
+        return _system_prompt;
+    }
+
+    snprintf(_system_prompt, kSystemPromptCap, "%s%s%s%s", kSystemPrompt, kPromptPrefix, ts, kPromptWithDate);
+    return _system_prompt;
 }
 
 bool ChatScreen::append_answer(const char* text, size_t len)
@@ -2131,6 +2213,11 @@ void ChatScreen::execute_call(const tools::Call& call)
     // выдуманный моделью адрес (Р-036). Модель всё равно вправе передать свой —
     // её аргумент важнее: она видела конкретную страницу.
     _tool_ctx.web_source_url = (_web_sources != nullptr) ? web::primary_url(*_web_sources) : nullptr;
+    // Напоминания: то же хранилище, что у экрана Ctrl+B. Указатель, а не
+    // копия — иначе агент ставил бы напоминание в одну память, а экран
+    // показывал другую. `ready()` проверяется здесь, а не в setup(): карту
+    // могли вынуть посреди сеанса, и тогда честный ответ — «недоступны».
+    _tool_ctx.reminders = (_reminders != nullptr && _reminders->ready()) ? _reminders : nullptr;
 
     char ts[32];
     now_iso(ts, sizeof(ts));
@@ -2420,6 +2507,10 @@ void ChatScreen::resolve_delete(bool confirmed)
         _tool_ctx.hits = _doc_hits;
         _tool_ctx.hits_cap = 16;
         _tool_ctx.confirmed = true;
+        // Напоминания — тоже: после подтверждения удаления модель может
+        // следующим вызовом поставить напоминание, и контекст должен быть
+        // полным. Пустой указатель тут означал бы «нет карты» на живой карте.
+        _tool_ctx.reminders = (_reminders != nullptr && _reminders->ready()) ? _reminders : nullptr;
 
         char ts[32];
         now_iso(ts, sizeof(ts));
@@ -2649,6 +2740,35 @@ void ChatScreen::finish_search()
 
 // --- Периодика --------------------------------------------------------------
 
+void ChatScreen::update_reminder_banner()
+{
+    // Раз в секунду: срок наступает в полночь, а не в произвольном кадре, и
+    // пересчитывать «просрочено на N дней» сто раз в секунду незачем —
+    // проход по 64 записям с календарной арифметикой не бесплатный.
+    static constexpr unsigned long kCheckMs = 1000;
+    if (millis() - _reminder_checked_ms < kCheckMs) return;
+    _reminder_checked_ms = millis();
+
+    char now[192];
+    now[0] = '\0';
+    if (_reminders != nullptr) {
+        reminder::Moment current{};
+        if (hw::ReminderStore::now(&current)) {
+            reminder::banner_text(_reminders->list(), current, now, sizeof(now));
+        }
+    }
+
+    if (strcmp(now, _reminder_banner) == 0) return;
+
+    // Текст сменился — значит либо срок наступил, либо напоминание отметили
+    // (или поставили новое, а старое пора). Полосу перерисовываем целиком: она
+    // одна строка, и частичная правка здесь только усложнила бы код.
+    snprintf(_reminder_banner, sizeof(_reminder_banner), "%s", now);
+    // Показываем только когда полоса свободна: сообщение важнее баннера, и
+    // перебивать его напоминанием нельзя.
+    if (_error[0] == '\0') _redraw_error = true;
+}
+
 void ChatScreen::tick()
 {
     // Голос продвигается первым и независимо от модели: распознавание может
@@ -2702,6 +2822,8 @@ void ChatScreen::tick()
         // экране после подключения до следующей ошибки или подсказки.
         _redraw_error = true;
     }
+
+    update_reminder_banner();
 
     // Ход закончился: либо закрываем ответ, либо идём на следующий шаг агента.
     // Делаем это здесь, а не в обработчике потока: start() нового запроса
@@ -3663,11 +3785,21 @@ void ChatScreen::draw_error()
     // Раньше отказ сервера и «введите вопрос» были одной оранжевой строкой.
     M5.Display.fillRect(0, error_y(), M5.Display.width(), 30, _failed ? kColorErrorBg : TFT_BLACK);
 
-    // Нет ни сообщения, ни ошибки, а сети нет — в этой же полосе стоит баннер
-    // офлайн-режима. Место выбрано то же намеренно: вторая строка рядом
-    // спорила бы с ошибкой, а правило показа (util/offline) как раз говорит,
-    // что сообщение важнее баннера.
+    // Нет ни сообщения, ни ошибки: полоса отдана баннерам. Порядок — по
+    // важности для человека здесь и сейчас. Напоминание важнее отсутствия
+    // сети: «пора почистить фильтр» — это дело, которое он иначе забудет, а
+    // офлайн-баннер он и так видит по трею. Сообщение об ошибке важнее обоих,
+    // и ради этого правила они живут в одной полосе, а не в двух строках.
     if (_error[0] == '\0') {
+        if (_reminder_banner[0] != '\0') {
+            char buf[192];
+            const char* shown = ui::fit_width(_reminder_banner, M5.Display.width() - 2 * kMarginX, buf, sizeof(buf));
+            // Жёлтый: это не ошибка, но и не фон. Строка живёт на чёрной
+            // подложке (_failed == false), поэтому обычный `text` подходит.
+            ui::text(shown, kMarginX, error_y(), TFT_YELLOW);
+            return;
+        }
+
         const bool connected = _wifi != nullptr && _wifi->connected();
         const bool connecting = _wifi != nullptr && _wifi->connecting();
         if (offline::banner_visible(connected, connecting, false)) {

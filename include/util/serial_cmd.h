@@ -27,17 +27,18 @@ namespace serialcmd {
 /// функция, и тащить в неё перечисление прошивки значило бы сделать её
 /// непроверяемой на хосте. Соответствие «здесь» ↔ «в main» — один `switch`.
 enum class Screen : uint8_t {
-    None,      ///< имя не распознано
-    Chat,      ///< `screen chat`
-    Threads,   ///< `screen threads` — список тредов
-    Notes,     ///< `screen notes` — архив документов
-    Wifi,      ///< `screen wifi`
-    Api,       ///< `screen api` — настройки API
-    Help,      ///< `screen help` — меню и справка
-    Diag,      ///< `screen diag` — диагностика клавиатуры
-    About,     ///< `screen about` — «О программе»
-    Settings,  ///< `screen settings` — параметры устройства
-    Ota,       ///< `screen ota` — обновление прошивки
+    None,       ///< имя не распознано
+    Chat,       ///< `screen chat`
+    Threads,    ///< `screen threads` — список тредов
+    Notes,      ///< `screen notes` — архив документов
+    Wifi,       ///< `screen wifi`
+    Api,        ///< `screen api` — настройки API
+    Help,       ///< `screen help` — меню и справка
+    Diag,       ///< `screen diag` — диагностика клавиатуры
+    About,      ///< `screen about` — «О программе»
+    Settings,   ///< `screen settings` — параметры устройства
+    Ota,        ///< `screen ota` — обновление прошивки
+    Reminders,  ///< `screen reminders` — напоминания
 };
 
 /// Что делать с пришедшей строкой.
@@ -144,7 +145,8 @@ struct OtaArgs {
 ///                    `layout`, `warn+1`, `crit-1`, `shut+1`, `tz+1` — эквивалент
 ///                    стрелок, чтобы проверять экран скриптом
 ///   `screen <имя>` — открыть экран: `chat`, `threads`, `notes`, `wifi`,
-///                    `api`, `help`, `diag`, `about`, `settings`, `ota`
+///                    `api`, `help`, `diag`, `about`, `settings`, `ota`,
+///                    `reminders`
 ///   `ota status`   — состояние обновления (ничего не меняет)
 ///   `ota check <файл>` — проверить образ, не записывая
 ///   `ota start <файл> yes` — записать образ (без `yes` — отказ)
@@ -427,6 +429,15 @@ RmArgs parse_rm(const char* line, size_t len);
 
 /// Подсказка про удаление файла (`rm …`).
 const char* rm_help_text();
+
+/// Защищён ли путь от `rm`: настройки, архив или треды.
+///
+/// Сравнение без учёта регистра: FAT32 регистронезависима, поэтому
+/// `/NOTES/inbox/x` и `/Config.JSON` открывают те же файлы, что и `/notes/…`
+/// и `/config.json`. Раньше `rm` сравнивал буквально, и `/NOTES/…` удалялся
+/// вопреки обещанию «`/notes` не удаляются никогда» (найдено на плате
+/// 15.12.2026). Граница каталога тоже важна: `/notes2` — другой файл.
+bool rm_is_protected(const char* path);
 
 /// Подсказка по командам — одна строка, чтобы не засорять лог.
 const char* help_text();

@@ -29,13 +29,16 @@
 #include <stdint.h>
 
 #include "util/doc_api.h"
+#include "util/reminder.h"
 
 namespace tools {
 
 /// Предел числа инструментов.
 ///
-/// Пять архивных плюс `web_search`.
-constexpr size_t kMaxTools = 8;
+/// Пять архивных, `web_search` и четыре про напоминания. Раньше здесь стояло 8 —
+/// ровно столько и было нужно; запас оставлен, потому что добавление
+/// инструмента не должно требовать правки чужого модуля.
+constexpr size_t kMaxTools = 12;
 
 /// Максимальная длина текста результата, который уходит модели.
 /// 4 КБ — из docs/ARCHITECTURE.md §4.4. Больше не нужно: модель всё равно
@@ -96,6 +99,11 @@ struct Context {
     uint8_t search_max_results{0};
     /// Обработчик просит выполнить поиск вместо возврата результата.
     bool needs_search{false};
+
+    /// Хранилище напоминаний (remindapi::Store) — как void*, чтобы реестр не
+    /// зависел от реализации и собирался в env:native. nullptr — SD не готова,
+    /// и инструменты честно отвечают «напоминания недоступны».
+    void* reminders{nullptr};
 };
 
 /// Обработчик инструмента.
@@ -156,6 +164,14 @@ private:
 /// @param out_len   его размер
 /// @return false, если поля нет, оно не строка или не влезло
 bool arg_string(const char* args_json, size_t args_len, const char* key, char* out, size_t out_len);
+
+/// Длина строкового поля в байтах, не копируя его.
+///
+/// Нужна, чтобы отличить «поля нет» от «поле есть, но длиннее буфера»: это
+/// разные ошибки, и вторая требует «сократи текст», а не «передай поле».
+///
+/// @return длина строки, `0` — поля нет, оно не строка или пустое
+size_t arg_string_len(const char* args_json, size_t args_len, const char* key);
 
 /// Достать целое поле с умолчанием.
 int arg_int(const char* args_json, size_t args_len, const char* key, int fallback);

@@ -34,14 +34,27 @@ Store* require_store(tools::Context& ctx)
 /// Прочитать обязательное строковое поле с понятной ошибкой.
 ///
 /// Подсказка с примером — не украшение: по ней модель исправляет аргументы.
+///
+/// Три причины отказа различаются намеренно. «Поля нет» модель исправляет
+/// одним способом, а «поле есть, но не влезло в буфер» — другим: сократить.
+/// Одна фраза на оба случая заставляет модель править верные аргументы и
+/// повторять тот же вызов, а человек видит «инструмент сломался».
 bool need_string(tools::Context& ctx, const char* args, size_t args_len, const char* key, const char* example,
     char* out, size_t out_len)
 {
     if (tools::arg_string(args, args_len, key, out, out_len)) return true;
 
-    char msg[256];
-    snprintf(
-        msg, sizeof(msg), "в аргументах нет поля «%s» или оно не строка. Пример: {\"%s\": \"%s\"}", key, key, example);
+    char msg[320];
+    const size_t got = tools::arg_string_len(args, args_len, key);
+    if (got >= out_len) {
+        snprintf(msg, sizeof(msg),
+            "поле «%s» длиннее %u байт — сократи его и повтори вызов. Значение в байтах, а русская буква занимает "
+            "два.",
+            key, static_cast<unsigned>(out_len - 1));
+    } else {
+        snprintf(msg, sizeof(msg), "в аргументах нет поля «%s» или оно не строка. Пример: {\"%s\": \"%s\"}", key, key,
+            example);
+    }
     tools::set_error(ctx, msg);
     return false;
 }
@@ -267,6 +280,20 @@ bool write_doc(const char* args, size_t args_len, tools::Context& ctx)
         return false;
     }
     if (!tools::arg_string(args, args_len, "content", ctx.body, ctx.body_cap)) {
+        // Документ больше предела — не «нет поля»: модель должна разбить запись
+        // на части, а не искать ошибку в аргументах, которые верны.
+        if (tools::arg_string_len(args, args_len, "content") >= ctx.body_cap) {
+            // Буфер посчитан: само сообщение — 228 байт кириллицы, «%u» в нём
+            // заменяется на счётчик предела, и обрезать его нельзя — модель
+            // получила бы обрубок инструкции.
+            char msg[256];
+            snprintf(msg, sizeof(msg),
+                "текст документа длиннее %u байт — разбей запись на части: сначала создай документ с первой частью, "
+                "потом дописывай остальное.",
+                static_cast<unsigned>(ctx.body_cap - 1));
+            tools::set_error(ctx, msg);
+            return false;
+        }
         tools::set_error(
             ctx, "в аргументах нет поля «content» или оно не строка. Пример: {\"content\": \"# Заметка\\n\\nТекст\"}");
         return false;
