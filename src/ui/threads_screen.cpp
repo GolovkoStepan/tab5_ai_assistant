@@ -19,6 +19,7 @@
 
 #include "ui/draw.h"
 #include "ui/softkeyboard.h"
+#include "ui/theme.h"
 #include "ui/tray.h"
 #include "util/chat_list.h"
 #include "util/list_page.h"
@@ -70,11 +71,9 @@ int scrollbar_x()
     return M5.Display.width() - kScrollW;
 }
 
-constexpr uint16_t kColorSelected = 0x0320;  // тёмно-зелёный
-constexpr uint16_t kColorDim = TFT_LIGHTGRAY;
-constexpr uint16_t kColorFaint = TFT_DARKGRAY;
-constexpr uint16_t kColorBad = TFT_ORANGE;
-constexpr uint16_t kColorFrame = 0x18E3;
+constexpr uint16_t kColorDim = theme::kTextDim;
+constexpr uint16_t kColorFaint = theme::kTextFaint;
+constexpr uint16_t kColorBad = theme::kDanger;
 
 bool is_char(const hw::KeyEvent& ev)
 {
@@ -555,7 +554,7 @@ void ThreadsScreen::draw()
         // один раз при входе: перечислить все щели между областями можно, но
         // одна забытая полоска останется висеть чужим текстом — так «Вопрос…»
         // из поля ввода чата и оказался в списке тредов.
-        M5.Display.fillScreen(TFT_BLACK);
+        M5.Display.fillScreen(ui::theme::kBg);
         _need_clear = false;
     }
 
@@ -588,7 +587,7 @@ void ThreadsScreen::draw()
 
 void ThreadsScreen::draw_header()
 {
-    M5.Display.fillRect(0, 0, M5.Display.width(), kListY, TFT_BLACK);
+    M5.Display.fillRect(0, 0, M5.Display.width(), kListY, ui::theme::kBg);
 
     char left[96];
     if (_searching) {
@@ -607,18 +606,20 @@ void ThreadsScreen::draw_header()
             snprintf(p, room, " · с %u", static_cast<unsigned>(_page_offset + 1));
         }
     }
-    ui::text(left, kMargin, kTitleY, TFT_WHITE);
-
-    // Открытый тред — справа: так видно, какой разговор сейчас в чате, и что
-    // удаление относится не обязательно к нему.
-    //
-    // Правее — трей, поэтому подпись прижимается к его левой границе, а не к
-    // краю экрана: иначе они бы накладывались.
+    // Заголовок крупный, с акцентной полоской. Справа — «открыт: <slug>»,
+    // поэтому место под сам заголовок укорачивается, когда эта подпись есть.
+    const int right_edge = ui::tray_left_edge(M5.Display.width());
+    int header_right = right_edge;
     if (_store != nullptr && _store->slug()[0] != '\0') {
         char right[96];
         snprintf(right, sizeof(right), "открыт: %s", _store->slug());
-        ui::text_right(right, ui::tray_left_edge(M5.Display.width()), kTitleY, kColorFaint);
+        ui::text_right(right, right_edge, kTitleY + 2, kColorFaint);
+        // Место под заголовок укорачиваем на реальную ширину подписи, а не на
+        // фиксированный резерв: иначе короткий slug зря съедал бы 220 px.
+        M5.Display.setFont(ui::font());
+        header_right -= M5.Display.textWidth(right) + 16;
     }
+    ui::header(left, kMargin, kTitleY - 1, header_right);
 
     ui::draw_tray(M5.Display.width());
 }
@@ -628,7 +629,7 @@ void ThreadsScreen::draw_list()
     const int list_h = visible_rows() * kRowH;
 
     if (_count == 0) {
-        M5.Display.fillRect(0, kListY, scrollbar_x(), list_h, TFT_BLACK);
+        M5.Display.fillRect(0, kListY, scrollbar_x(), list_h, ui::theme::kBg);
         ui::text("Тредов нет.", kMargin, kListY + 20, kColorDim);
         ui::text("Ctrl+N — создать первый.", kMargin, kListY + 48, kColorFaint);
         _drawn_selected = _selected;
@@ -650,7 +651,7 @@ void ThreadsScreen::draw_list()
     // строки прежнего списка.
     if (rows < visible_rows()) {
         const int from = kListY + rows * kRowH;
-        M5.Display.fillRect(0, from, scrollbar_x(), kListY + list_h - from, TFT_BLACK);
+        M5.Display.fillRect(0, from, scrollbar_x(), kListY + list_h - from, ui::theme::kBg);
     }
 
     draw_scrollbar();
@@ -728,20 +729,19 @@ void ThreadsScreen::draw_row(int row, bool fill_bg)
     // полосы прокрутки: её столбец эта функция не трогает никогда, иначе
     // перерисовка двух строк при смене выбора оставляла бы в полосе дыры.
     if (fill_bg) {
-        M5.Display.fillRect(0, y, scrollbar_x(), kRowH, TFT_BLACK);
+        M5.Display.fillRect(0, y, scrollbar_x(), kRowH, ui::theme::kBg);
     }
 
     if (sel) {
-        // Подсветка строго внутри строки, без выхода за её верхнюю границу:
-        // рамка с y−3 залезала на предыдущую строку, и при снятии выбора её
-        // верхние 3 px оставались висеть зелёной полоской — та самая «рамка»
-        // на строках, которые уже не выбраны.
-        M5.Display.fillRect(kMargin - 6, y, M5.Display.width() - 2 * kMargin + 12, kRowH - 2, kColorSelected);
+        // Подсветка строго внутри строки, со скруглением и акцентной полосой
+        // слева. Заливка при снятии выбора — fillRect строки выше: он стирает
+        // и «уголки» скругления.
+        ui::selection(kMargin - 6, y + 1, M5.Display.width() - 2 * kMargin, kRowH - 3);
     }
 
-    // Столбцы фиксированные, чтобы строки не «плясали»: маркер, дата, заголовок,
-    // размер.
-    ui::text(sel ? ">" : " ", kMargin, y, sel ? TFT_YELLOW : kColorFaint);
+    // Столбцы фиксированные, чтобы строки не «плясали»: дата, заголовок,
+    // размер. Маркер `>` заменён акцентной полосой выбора.
+    const uint16_t bg = sel ? theme::kAccentSoft : theme::kBg;
 
     chatlist::Stamp stamp;
     stamp.year = item.year;
@@ -754,7 +754,7 @@ void ThreadsScreen::draw_row(int row, bool fill_bg)
     char date[24];
     date[0] = '\0';
     chatlist::format_stamp(stamp, date, sizeof(date));
-    ui::text(date, kMargin + 18, y, item.time_known ? kColorDim : kColorFaint);
+    ui::text(date, kMargin + 18, y, item.time_known ? kColorDim : kColorFaint, bg);
 
     // Размер файла — правый столбец. Его ширину вычитаем из места под заголовок
     // до отрисовки: иначе длинный вопрос наезжал бы на размер.
@@ -778,9 +778,9 @@ void ThreadsScreen::draw_row(int row, bool fill_bg)
     static char title_buf[112];
     const int title_room = M5.Display.width() - kMargin - size_room - title_x;
     ui::text(ui::fit_width(title, title_room, title_buf, sizeof(title_buf)), title_x, y,
-        item.title[0] != '\0' ? TFT_WHITE : kColorFaint);
+        item.title[0] != '\0' ? theme::kText : kColorFaint, bg);
 
-    if (size[0] != '\0') ui::text_right(size, M5.Display.width() - kMargin, y, kColorFaint);
+    if (size[0] != '\0') ui::text_right(size, M5.Display.width() - kMargin, y, kColorFaint, bg);
 }
 
 void ThreadsScreen::draw_scrollbar()
@@ -791,10 +791,8 @@ void ThreadsScreen::draw_scrollbar()
 
     // Сам столбец чистим всегда: после сдвига изображения ползунок с прежнего
     // места остался бы висеть, если полоса стала не нужна.
-    M5.Display.fillRect(x, track_top, kScrollW, track_h, TFT_BLACK);
+    M5.Display.fillRect(x, track_top, kScrollW, track_h, theme::kBg);
     if (_count <= static_cast<size_t>(visible_rows())) return;
-
-    M5.Display.fillRect(x, track_top, kScrollW, track_h, kColorFrame);
 
     int thumb_h = static_cast<int>(static_cast<long>(track_h) * visible_rows() / static_cast<long>(_count));
     if (thumb_h < 20) thumb_h = 20;
@@ -803,13 +801,13 @@ void ThreadsScreen::draw_scrollbar()
     const int max_first = static_cast<int>(_count) - visible_rows();
     const int thumb_y = track_top + (max_first > 0 ? travel * _first / max_first : 0);
 
-    M5.Display.fillRect(x, thumb_y, kScrollW, thumb_h, kColorDim);
+    ui::scrollbar(x, track_top, kScrollW, track_h, thumb_y, thumb_h);
 }
 
 void ThreadsScreen::draw_footer()
 {
     // Вся полоса разом: подтверждение и ошибка лежат рядом, и чистить их по
-    // отдельности значило бы затирать соседнюю строку чёрным прямоугольником.
+    // отдельности значило бы затирать соседнюю строку фоном.
     ui::soft_clear(footer_y());
 
     if (_armed >= 0) {

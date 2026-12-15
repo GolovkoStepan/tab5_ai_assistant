@@ -14,6 +14,7 @@
 #include "app_config.h"
 #include "ui/draw.h"
 #include "ui/softkeyboard.h"
+#include "ui/theme.h"
 #include "ui/tray.h"
 #include "util/api_key.h"
 
@@ -35,11 +36,8 @@ constexpr int kValueY = 30;
 /// полосу самой панели (см. draw_error).
 constexpr int kErrorY = 540;
 
-constexpr uint16_t kColorSelected = 0x0320;  // тёмно-зелёный
-constexpr uint16_t kColorDim = TFT_LIGHTGRAY;
-constexpr uint16_t kColorFaint = TFT_DARKGRAY;
-constexpr uint16_t kColorBad = TFT_ORANGE;
-constexpr uint16_t kColorFrame = 0x18E3;
+constexpr uint16_t kColorFaint = theme::kTextFaint;
+constexpr uint16_t kColorBad = theme::kDanger;
 
 /// Отступ справа от каретки, чтобы она не прилипала к подсказке.
 constexpr int kCaretPad = 12;
@@ -604,7 +602,7 @@ char* ApiSettingsScreen::field_buffer(Field f, size_t* cap)
 
 void ApiSettingsScreen::clear_band(int y, int h)
 {
-    M5.Display.fillRect(0, y, M5.Display.width(), h, TFT_BLACK);
+    M5.Display.fillRect(0, y, M5.Display.width(), h, ui::theme::kBg);
 }
 
 void ApiSettingsScreen::draw()
@@ -632,7 +630,7 @@ void ApiSettingsScreen::draw()
 
 void ApiSettingsScreen::draw_all()
 {
-    M5.Display.fillScreen(TFT_BLACK);
+    M5.Display.fillScreen(ui::theme::kBg);
     draw_rows();
     draw_error();
     draw_hints();
@@ -641,13 +639,15 @@ void ApiSettingsScreen::draw_all()
 void ApiSettingsScreen::draw_rows()
 {
     clear_band(0, kRowsY);
-    ui::text("Настройки API", kMargin, kTitleY, TFT_WHITE);
+    const int right_edge = ui::tray_left_edge(M5.Display.width());
+    const bool no_wifi = _wifi != nullptr && !_wifi->connected();
+    ui::header("Настройки API", kMargin, kTitleY - 3, right_edge - (no_wifi ? 190 : 0));
 
     // Справа — только проблема: когда сети нет, настройки бесполезны, и надо
     // знать, что идти за ней в Ctrl+W. «сеть есть» здесь ничего не добавляло:
     // значок в трее и без того показывает, что подключение есть.
-    if (_wifi != nullptr && !_wifi->connected()) {
-        ui::text_right("нет сети · Ctrl+W", ui::tray_left_edge(M5.Display.width()), kTitleY, kColorBad);
+    if (no_wifi) {
+        ui::text_right("нет сети · Ctrl+W", right_edge, kTitleY + 2, kColorBad);
     }
 
     ui::draw_tray(M5.Display.width());
@@ -693,10 +693,15 @@ void ApiSettingsScreen::draw_caret_line(const char* value, int y, int room, uint
 
     // Клип по полю значения: строка физически шире окна, и без клипа она
     // залезла бы на подсказку справа и на соседние строки.
+    //
+    // Сначала заливаем скруглённую подложку целиком (та же fillRoundRect, что
+    // и в surface): затираем прежний текст, включая «уголки». Внутренний клип
+    // с отступом 4 px не даёт тексту и каретке зайти на скругление.
+    constexpr int kInset = 4;
+    ui::surface(kMargin - kInset, y - 3, room + 2 * kInset, kCaretH + 6, bg, 6);
     M5.Display.setClipRect(kMargin, y - 2, room, kCaretH + 4);
-    M5.Display.fillRect(kMargin, y - 2, room, kCaretH + 4, bg);
-    ui::text_plain(value, x, y, TFT_WHITE);
-    M5.Display.fillRect(x + caret_x, y, kCaretW, kCaretH, TFT_WHITE);
+    ui::text_plain(value, x, y, theme::kText);
+    M5.Display.fillRect(x + caret_x, y, kCaretW, kCaretH, theme::kText);
     M5.Display.clearClipRect();
 }
 
@@ -708,10 +713,13 @@ void ApiSettingsScreen::draw_field_row(Field f)
     const bool numeric = stepper(f);
     const bool editing = sel && _mode == Mode::Editing;
 
-    M5.Display.fillRect(0, y, M5.Display.width(), kRowH, sel ? kColorSelected : TFT_BLACK);
-    if (sel) M5.Display.drawRect(0, y, M5.Display.width() - 1, kRowH - 1, kColorDim);
+    // Строка формы: выбранная — скруглённая подложка с акцентной полосой;
+    // прежняя область стирается фоном целиком, чтобы не оставались «уголки».
+    M5.Display.fillRect(0, y, M5.Display.width(), kRowH, theme::kBg);
+    if (sel) ui::selection(kMargin - 6, y + 2, M5.Display.width() - 2 * kMargin + 12, kRowH - 4);
+    const uint16_t bg = sel ? theme::kAccentSoft : theme::kBg;
 
-    ui::text(field_name(f), kMargin, y + kLabelY, sel ? TFT_YELLOW : kColorFaint);
+    ui::text(field_name(f), kMargin, y + kLabelY, sel ? theme::kWarn : kColorFaint, bg);
 
     // Подсказка справа: у числовых — что означает значение, у строковых — как
     // редактировать. Считаем её ширину заранее: длинный адрес не должен на неё
@@ -734,7 +742,7 @@ void ApiSettingsScreen::draw_field_row(Field f)
     if (hint != nullptr) {
         M5.Display.setFont(ui::font());
         hint_room = M5.Display.textWidth(hint) + 2 * kMargin;
-        ui::text_right(hint, M5.Display.width() - kMargin, y + kValueY, kColorFaint);
+        ui::text_right(hint, M5.Display.width() - kMargin, y + kValueY, kColorFaint, bg);
     }
 
     char value[settings::kMaxUrl + 48];
@@ -744,12 +752,15 @@ void ApiSettingsScreen::draw_field_row(Field f)
     // куда именно встанет буква, и ← → выглядят как «ничего не происходит».
     // У ключа на экране только хвост и счётчик — каретки там нет.
     if (editing && caret_editable(f)) {
-        draw_caret_line(value, y + kValueY, M5.Display.width() - hint_room, sel ? kColorSelected : TFT_BLACK);
+        const int room = M5.Display.width() - 2 * kMargin - hint_room;
+        // Подложку рисует сама draw_caret_line: скруглённой целиком, чтобы
+        // при вводе не залить прямоугольником её «уголки».
+        draw_caret_line(value, y + kValueY, room, theme::kSurfaceRaised);
         return;
     }
 
     ui::text(ui::fit_width(value, M5.Display.width() - 2 * kMargin - hint_room, g_fit_buf, sizeof(g_fit_buf)), kMargin,
-        y + kValueY, TFT_WHITE);
+        y + kValueY, theme::kText, bg);
 }
 
 void ApiSettingsScreen::draw_error()
@@ -766,7 +777,7 @@ void ApiSettingsScreen::draw_error()
     clear_band(kErrorY, 60);
     if (_error[0] == '\0') return;
 
-    ui::text(_error, kMargin, kErrorY, _notice_ok ? TFT_GREEN : kColorBad);
+    ui::text(_error, kMargin, kErrorY, _notice_ok ? theme::kSuccess : kColorBad);
 }
 
 void ApiSettingsScreen::draw_hints()

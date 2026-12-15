@@ -96,6 +96,47 @@ void test_uptime_null_safety()
     TEST_ASSERT_EQUAL_STRING("", buf);
 }
 
+void test_c6_version_match()
+{
+    char buf[64];
+    about::c6_version_label(2, 13, 1, 2, 13, 1, buf, sizeof(buf));
+    TEST_ASSERT_EQUAL_STRING("v2.13.1", buf);
+
+    // Patch в другом месте — протокол тот же, «расходятся» писать нечестно.
+    about::c6_version_label(2, 13, 0, 2, 13, 1, buf, sizeof(buf));
+    TEST_ASSERT_EQUAL_STRING("v2.13.0", buf);
+}
+
+void test_c6_version_mismatch()
+{
+    char buf[64];
+    about::c6_version_label(1, 4, 1, 2, 13, 1, buf, sizeof(buf));
+    TEST_ASSERT_EQUAL_STRING("v1.4.1 (хост v2.13.1 — расходятся)", buf);
+
+    // Мажор тоже расхождение, даже при совпавшем миноре.
+    about::c6_version_label(1, 13, 1, 2, 13, 1, buf, sizeof(buf));
+    TEST_ASSERT_EQUAL_STRING("v1.13.1 (хост v2.13.1 — расходятся)", buf);
+}
+
+void test_c6_version_unknown()
+{
+    char buf[64];
+    about::c6_version_label(0, 0, 0, 2, 13, 1, buf, sizeof(buf));
+    TEST_ASSERT_EQUAL_STRING("неизвестно (Wi-Fi не поднят)", buf);
+}
+
+void test_c6_version_small_buffer()
+{
+    about::c6_version_label(2, 13, 1, 2, 13, 1, nullptr, 32);
+
+    char buf[4];
+    about::c6_version_label(2, 13, 1, 2, 13, 1, buf, sizeof(buf));
+    TEST_ASSERT_EQUAL_STRING("v2.", buf);
+
+    about::c6_version_label(2, 13, 1, 2, 13, 1, buf, 1);
+    TEST_ASSERT_EQUAL_STRING("", buf);
+}
+
 int main(int, char**)
 {
     UNITY_BEGIN();
@@ -106,5 +147,9 @@ int main(int, char**)
     RUN_TEST(test_uptime_large_value);
     RUN_TEST(test_uptime_small_buffer);
     RUN_TEST(test_uptime_null_safety);
+    RUN_TEST(test_c6_version_match);
+    RUN_TEST(test_c6_version_mismatch);
+    RUN_TEST(test_c6_version_unknown);
+    RUN_TEST(test_c6_version_small_buffer);
     return UNITY_END();
 }

@@ -49,6 +49,7 @@
 #include "ui/reminders_screen.h"
 #include "ui/softkeyboard.h"
 #include "ui/splash.h"
+#include "ui/theme.h"
 #include "ui/threads_screen.h"
 #include "ui/tray.h"
 #include "ui/wifi_screen.h"
@@ -223,8 +224,9 @@ namespace {
 /// многоточие. Покрытие нужного набора - 171 символ из 172 (пустой только
 /// пробел, так и должно быть).
 ///
-/// Заголовок рисуется тем же шрифтом: отдельный efontJA_24 стоит +750 КБ
-/// флеша ради одной строки на временном диагностическом экране.
+/// Заголовок диагностики рисуется крупным шрифтом из ui::draw.h (efontJA_24):
+/// кегль даёт иерархию без жирного начертания, которое стоило бы сотни
+/// килобайт флеша.
 const lgfx::IFont* kUiFont = &lgfx::fonts::efontJA_16;
 
 // --- Геометрия экрана 1280x720 ----------------------------------------------
@@ -299,7 +301,7 @@ void drawText(const char* text, int x, int y, uint16_t color, const lgfx::IFont*
 {
     M5.Display.setFont(font ? font : kUiFont);
     M5.Display.setTextDatum(textdatum_t::top_left);
-    M5.Display.setTextColor(color, TFT_BLACK);
+    M5.Display.setTextColor(color, ui::theme::kBg);
     M5.Display.drawString(text, x, y);
 }
 
@@ -414,12 +416,13 @@ void cellLabel(uint8_t row, uint8_t col, char* out, size_t out_len)
     }
 }
 
-/// Цвет ячейки: жёлтый - зажата сейчас, зелёный - уже нажимали.
+/// Цвет ячейки: янтарный — зажата сейчас, индиго — уже нажимали, тёмная
+/// рамка — ещё нет.
 uint16_t cellColor(uint8_t row, uint8_t col, bool pressed_now)
 {
-    if (pressed_now) return TFT_YELLOW;
-    if (g_seen[row * keymap::kCols + col]) return 0x0320;  // тёмно-зелёный
-    return 0x18E3;                                         // тёмно-серый
+    if (pressed_now) return ui::theme::kWarn;
+    if (g_seen[row * keymap::kCols + col]) return ui::theme::kAccentSoft;
+    return ui::theme::kBorder;
 }
 
 void drawCell(uint8_t row, uint8_t col, bool pressed_now)
@@ -430,16 +433,21 @@ void drawCell(uint8_t row, uint8_t col, bool pressed_now)
     const int h = kCellH - 4;
 
     const uint16_t fill = cellColor(row, col, pressed_now);
-    M5.Display.fillRect(x, y, w, h, fill);
-    M5.Display.drawRect(x, y, w, h, TFT_DARKGRAY);
+    const uint16_t edge =
+        pressed_now ? ui::theme::kWarn : (g_seen[row * keymap::kCols + col] ? ui::theme::kAccent : ui::theme::kBorder);
+    // Ячейки — скруглённые клавиши; текст без фона под глифами, чтобы
+    // поверхность оставалась ровной.
+    M5.Display.fillRoundRect(x, y, w, h, 5, fill);
+    M5.Display.drawRoundRect(x, y, w, h, 5, edge);
 
     char label[16];
     cellLabel(row, col, label, sizeof(label));
 
     M5.Display.setFont(kUiFont);
     M5.Display.setTextDatum(textdatum_t::middle_center);
-    M5.Display.setTextColor(pressed_now ? TFT_BLACK : TFT_WHITE, fill);
+    M5.Display.setTextColor(pressed_now ? ui::theme::kBg : ui::theme::kText);
     M5.Display.drawString(label, x + w / 2, y + h / 2);
+    M5.Display.setTextDatum(textdatum_t::top_left);
 }
 
 int seenCount()
@@ -487,21 +495,21 @@ void updateGrid()
 /// Строка «Последняя: r2 c1 → "й"».
 void drawLast()
 {
-    M5.Display.fillRect(0, kLastY, M5.Display.width(), 24, TFT_BLACK);
-    drawText(g_last_text[0] ? g_last_text : "Последняя: -", kMargin, kLastY, TFT_WHITE);
+    M5.Display.fillRect(0, kLastY, M5.Display.width(), 24, ui::theme::kBg);
+    drawText(g_last_text[0] ? g_last_text : "Последняя: -", kMargin, kLastY, ui::theme::kText);
 }
 
 /// Счётчик покрытия.
 void drawCoverage()
 {
-    M5.Display.fillRect(0, kCoverY, M5.Display.width(), 22, TFT_BLACK);
+    M5.Display.fillRect(0, kCoverY, M5.Display.width(), 22, ui::theme::kBg);
 
     const int total = keymap::kRows * keymap::kCols;
     const int done = seenCount();
 
     char head[96];
     snprintf(head, sizeof(head), "Проверено %d из %d, раскладка %s", done, total, layoutName());
-    drawText(head, kMargin, kCoverY, done == total ? TFT_GREEN : TFT_WHITE);
+    drawText(head, kMargin, kCoverY, done == total ? ui::theme::kSuccess : ui::theme::kText);
 
     g_drawn_layout = g_keyboard.layout();
 }
@@ -509,15 +517,15 @@ void drawCoverage()
 /// Список ненажатых позиций, по несколько строк.
 void drawMissed()
 {
-    M5.Display.fillRect(0, kMissedY, M5.Display.width(), kTargetsY - kMissedY - 4, TFT_BLACK);
+    M5.Display.fillRect(0, kMissedY, M5.Display.width(), kTargetsY - kMissedY - 4, ui::theme::kBg);
 
     const int total = keymap::kRows * keymap::kCols;
     if (seenCount() == total) {
-        drawText("Все клавиши нажимались.", kMargin, kMissedY, TFT_GREEN);
+        drawText("Все клавиши нажимались.", kMargin, kMissedY, ui::theme::kSuccess);
         return;
     }
 
-    drawText("Не нажимались:", kMargin, kMissedY, TFT_LIGHTGRAY);
+    drawText("Не нажимались:", kMargin, kMissedY, ui::theme::kTextDim);
 
     char line[kCharsPerLine + 1] = {};
     size_t used = 0;
@@ -531,7 +539,7 @@ void drawMissed()
         const int n = snprintf(item, sizeof(item), "%d,%d ", i / keymap::kCols, i % keymap::kCols);
         if (used + static_cast<size_t>(n) >= sizeof(line)) {
             line[used] = '\0';
-            drawText(line, kMargin, kMissedY + 22 + line_no * 22, TFT_LIGHTGRAY);
+            drawText(line, kMargin, kMissedY + 22 + line_no * 22, ui::theme::kTextDim);
             ++line_no;
             used = 0;
             line[0] = '\0';
@@ -547,32 +555,32 @@ void drawMissed()
     }
     if (used > 0) {
         line[used] = '\0';
-        drawText(line, kMargin, kMissedY + 22 + line_no * 22, TFT_LIGHTGRAY);
+        drawText(line, kMargin, kMissedY + 22 + line_no * 22, ui::theme::kTextDim);
     } else if (clipped) {
-        drawText("…", kMargin, kMissedY + 22 + line_no * 22, TFT_LIGHTGRAY);
+        drawText("…", kMargin, kMissedY + 22 + line_no * 22, ui::theme::kTextDim);
     }
 }
 
 /// Калибровочные мишени: крестик и буква.
 void drawTargets()
 {
-    drawText("Тач: коснитесь мишени - покажу координату и отклонение", kMargin, kTargetsY, TFT_DARKGRAY);
+    drawText("Тач: коснитесь мишени - покажу координату и отклонение", kMargin, kTargetsY, ui::theme::kTextFaint);
 
     for (const Target& t : kTargets) {
-        M5.Display.drawFastHLine(t.x - 14, t.y, 29, TFT_MAGENTA);
-        M5.Display.drawFastVLine(t.x, t.y - 14, 29, TFT_MAGENTA);
-        M5.Display.drawCircle(t.x, t.y, 3, TFT_MAGENTA);
+        M5.Display.drawFastHLine(t.x - 14, t.y, 29, ui::theme::kCyan);
+        M5.Display.drawFastVLine(t.x, t.y - 14, 29, ui::theme::kCyan);
+        M5.Display.drawCircle(t.x, t.y, 3, ui::theme::kCyan);
 
         char name[2] = {t.name, '\0'};
-        drawText(name, t.x + 18, t.y - 8, TFT_MAGENTA);
+        drawText(name, t.x + 18, t.y - 8, ui::theme::kCyan);
     }
 }
 
 /// Результат последнего касания: координата, ближайшая мишень и отклонение.
 void drawTouchText()
 {
-    M5.Display.fillRect(0, kTouchTextY, M5.Display.width(), 26, TFT_BLACK);
-    drawText(g_touch_text, kMargin, kTouchTextY, g_has_touch ? TFT_MAGENTA : TFT_DARKGRAY);
+    M5.Display.fillRect(0, kTouchTextY, M5.Display.width(), 26, ui::theme::kBg);
+    drawText(g_touch_text, kMargin, kTouchTextY, g_has_touch ? ui::theme::kCyan : ui::theme::kTextFaint);
 }
 
 /// Крестик в точке касания. Нужен именно визуально: без него нельзя глазами
@@ -580,10 +588,10 @@ void drawTouchText()
 void drawTouchMarker(int x, int y)
 {
     constexpr int kArm = 18;
-    M5.Display.drawCircle(x, y, 14, TFT_YELLOW);
-    M5.Display.drawCircle(x, y, 2, TFT_YELLOW);
-    M5.Display.drawFastHLine(x - kArm, y, 2 * kArm + 1, TFT_YELLOW);
-    M5.Display.drawFastVLine(x, y - kArm, 2 * kArm + 1, TFT_YELLOW);
+    M5.Display.drawCircle(x, y, 14, ui::theme::kWarn);
+    M5.Display.drawCircle(x, y, 2, ui::theme::kWarn);
+    M5.Display.drawFastHLine(x - kArm, y, 2 * kArm + 1, ui::theme::kWarn);
+    M5.Display.drawFastVLine(x, y - kArm, 2 * kArm + 1, ui::theme::kWarn);
 }
 
 /// Область под крестиком, сохранённая перед его отрисовкой.
@@ -652,16 +660,20 @@ void updateTouchText(int x, int y)
 /// Полная отрисовка экрана.
 void drawAll()
 {
-    M5.Display.fillScreen(TFT_BLACK);
+    M5.Display.fillScreen(ui::theme::kBg);
 
-    drawText(g_status, kMargin, kStatusY, TFT_CYAN);
+    drawText(g_status, kMargin, kStatusY, ui::theme::kCyan);
 
     // Заголовок и тестовая строка кириллицы: строчные, заглавные, Ё,
     // типографские кавычки, знак номера. Сдвинута на 600, а не на 620: трей с
     // часами начинается с 952 px, и прежнее место кончалось на 948 — зазор
     // был в четыре пикселя.
-    drawText("TAB5 AI Assistant " APP_VERSION, kMargin, kTitleY, TFT_WHITE);
-    drawText("Съешь же ещё этих мягких булок — «Ёж» №5…", 600, kTitleY + 4, TFT_LIGHTGRAY);
+    // Заголовок диагностики крупным шрифтом с акцентной полоской — тот же
+    // стилем, что на остальных экранах; тестовая строка кириллицы остаётся
+    // мелкой и сдвинута правее.
+    M5.Display.fillRoundRect(kMargin, kTitleY + 3, 4, 22, 2, ui::theme::kAccent);
+    drawText("TAB5 AI Assistant " APP_VERSION, kMargin + 14, kTitleY, ui::theme::kText, ui::font_big());
+    drawText("Съешь же ещё этих мягких булок — «Ёж» №5…", 600, kTitleY + 4, ui::theme::kTextDim);
 
     drawGrid();
     drawLast();
@@ -680,7 +692,7 @@ void drawAll()
     const ui::SoftAction a[] = {ui::soft_action_ctrl("Чат", 'd'), ui::soft_action_ctrl("Меню", 'm')};
     if (ui::soft_hints(a, 2, false)) {
         drawText("Ctrl+Space — раскладка · Ctrl+L — сброс покрытия · Ctrl+D — чат · Ctrl+M — меню", kMargin,
-            kHintY - 16, TFT_DARKGRAY);
+            kHintY - 16, ui::theme::kTextFaint);
     }
 
     // Трей и здесь: экран диагностики — тоже экран устройства, а заряд и сеть
@@ -787,7 +799,7 @@ void draw_soft_panel()
         // панели под новой границей остался бы висеть.
         if (prev == ui::SoftMode::Full) {
             M5.Display.fillRect(0, M5.Display.height() - ui::SoftKeyboard::kHeight, M5.Display.width(),
-                ui::SoftKeyboard::kHeight, TFT_BLACK);
+                ui::SoftKeyboard::kHeight, ui::theme::kBg);
         }
         force_redraw_screen();
         // Экран перерисуется в следующем кадре — значит и панель надо нарисовать
@@ -1208,11 +1220,9 @@ void update_power_guard(bool force = false)
     // Аварийное выключение. Порядок важен: сначала сохранить тред, потом
     // погасить экран — иначе на карте остался бы оборванный ответ.
     logLine("Питание: разряд, выключаюсь");
-    M5.Display.fillScreen(TFT_BLACK);
-    M5.Display.setTextColor(TFT_ORANGE);
-    M5.Display.setFont(ui::font());
-    ui::text_center("Батарея разряжена — выключаюсь", M5.Display.width() / 2, 320, TFT_ORANGE);
-    ui::text_center("Сохраняю разговор…", M5.Display.width() / 2, 352, TFT_DARKGRAY);
+    M5.Display.fillScreen(ui::theme::kBg);
+    ui::text_center("Батарея разряжена — выключаюсь", M5.Display.width() / 2, 320, ui::theme::kWarn);
+    ui::text_center("Сохраняю разговор…", M5.Display.width() / 2, 352, ui::theme::kTextFaint);
 
     g_chat_screen.shutdown_save();
     g_notes_screen.flush_pending_save();
@@ -1276,6 +1286,15 @@ ui::AboutScreen::Info build_about_info()
         // узнать отсюда, чем набирать, а не искать причину в поломке.
         snprintf(info.keyboard, sizeof(info.keyboard), "%s", "A164 нет, экранная (низ экрана)");
     }
+
+    // Версию C6 спрашиваем у хоста ESP-Hosted: это чтение его статического
+    // снимка версий, а не обмен по SDIO. Пока Wi-Fi не поднят, там нули —
+    // строка честно скажет «неизвестно». Расхождение major.minor с хостом
+    // показывается рядом: именно оно роняло запись OTA (Р-083).
+    hw::C6Updater::Version c6, c6_host;
+    g_c6_updater.versions(c6, c6_host);
+    about::c6_version_label(
+        c6.major, c6.minor, c6.patch, c6_host.major, c6_host.minor, c6_host.patch, info.c6, sizeof(info.c6));
 
     if (g_wifi.connected()) {
         const char* ip = g_wifi.ip_text();
@@ -1979,9 +1998,9 @@ void setup()
 
         // На экране — короткая строка перед откатом: перезагрузка происходит
         // за доли секунды, и без неё человек видит «мигнуло и стало по-старому».
-        M5.Display.fillScreen(TFT_BLACK);
+        M5.Display.fillScreen(ui::theme::kBg);
         M5.Display.setFont(ui::font());
-        M5.Display.setTextColor(TFT_ORANGE, TFT_BLACK);
+        M5.Display.setTextColor(ui::theme::kWarn, ui::theme::kBg);
         M5.Display.setTextDatum(textdatum_t::top_left);
         M5.Display.drawString("Прошивка не запустилась — возвращаю прежнюю", 16, 40);
         M5.Display.drawString(reason, 16, 72);
@@ -1993,7 +2012,7 @@ void setup()
             // кабель. Молчать значило бы оставить человека с «ничего не
             // произошло».
             Serial.printf("OTA: %s\n", err);
-            M5.Display.setTextColor(TFT_RED, TFT_BLACK);
+            M5.Display.setTextColor(ui::theme::kDanger, ui::theme::kBg);
             M5.Display.drawString(err, 16, 112);
             delay(4000);
         }
@@ -2007,7 +2026,7 @@ void setup()
     // вверх ногами, правильный - 3.
     M5.Display.setRotation(3);
     M5.Display.setBrightness(128);
-    M5.Display.fillScreen(TFT_BLACK);
+    M5.Display.fillScreen(ui::theme::kBg);
 
     // Заставка как только есть куда рисовать. Дальше каждый этап инициализации
     // отмечается в ней же: экран не остаётся чёрным на несколько секунд, и

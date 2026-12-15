@@ -11,6 +11,8 @@
 #include <stdio.h>
 #include <string.h>
 
+#include "ui/theme.h"
+
 namespace ui {
 
 /// Базовая линия нижней строки подсказок — одна на все экраны.
@@ -37,12 +39,22 @@ inline const lgfx::IFont* font()
     return &lgfx::fonts::efontJA_16;
 }
 
+/// Крупный шрифт для заголовков экранов: efontJA_24.
+///
+/// Жирные начертания (`efontJA_16_b`, `efontJA_24_b`) есть в M5GFX, но каждое
+/// весит 465–794 КБ флеша — ради заголовков не подключаем. Разница кегля уже
+/// отделяет заголовок от текста, а акцентная полоска слева добавляет иерархии.
+inline const lgfx::IFont* font_big()
+{
+    return &lgfx::fonts::efontJA_24;
+}
+
 /// Рисует строку с явно заданным выравниванием.
 ///
 /// Выравнивание НЕ наследуется между вызовами намеренно: ячейки сетки
 /// переключают datum на middle_center, и если после этого не задать его заново,
 /// строка уезжает и обрезается слева. Это уже случалось на диагностике.
-inline void text(const char* text, int x, int y, uint16_t fg, uint16_t bg = TFT_BLACK, const lgfx::IFont* f = nullptr)
+inline void text(const char* text, int x, int y, uint16_t fg, uint16_t bg = theme::kBg, const lgfx::IFont* f = nullptr)
 {
     M5.Display.setFont(f ? f : ui::font());
     M5.Display.setTextDatum(textdatum_t::top_left);
@@ -66,9 +78,10 @@ inline void text_plain(const char* text, int x, int y, uint16_t fg, const lgfx::
 }
 
 /// Строка, прижатая к правому краю.
-inline void text_right(const char* text, int right, int y, uint16_t fg, uint16_t bg = TFT_BLACK)
+inline void text_right(
+    const char* text, int right, int y, uint16_t fg, uint16_t bg = theme::kBg, const lgfx::IFont* f = nullptr)
 {
-    M5.Display.setFont(ui::font());
+    M5.Display.setFont(f ? f : ui::font());
     M5.Display.setTextDatum(textdatum_t::top_right);
     M5.Display.setTextColor(fg, bg);
     M5.Display.drawString(text, right, y);
@@ -77,9 +90,10 @@ inline void text_right(const char* text, int right, int y, uint16_t fg, uint16_t
 }
 
 /// Строка, центрированная по горизонтали.
-inline void text_center(const char* text, int center_x, int y, uint16_t fg, uint16_t bg = TFT_BLACK)
+inline void text_center(
+    const char* text, int center_x, int y, uint16_t fg, uint16_t bg = theme::kBg, const lgfx::IFont* f = nullptr)
 {
-    M5.Display.setFont(ui::font());
+    M5.Display.setFont(f ? f : ui::font());
     M5.Display.setTextDatum(textdatum_t::top_center);
     M5.Display.setTextColor(fg, bg);
     M5.Display.drawString(text, center_x, y);
@@ -96,12 +110,13 @@ inline void text_center(const char* text, int center_x, int y, uint16_t fg, uint
 /// @param scratch     буфер для результата (используется, только если режем)
 /// @param scratch_len его размер, не меньше 2
 /// @return исходную строку, если она помещается, иначе — обрезанную с «…»
-inline const char* fit_width(const char* text, int room, char* scratch, size_t scratch_len)
+inline const char* fit_width(
+    const char* text, int room, char* scratch, size_t scratch_len, const lgfx::IFont* f = nullptr)
 {
     if (text == nullptr || room <= 0 || scratch == nullptr || scratch_len < 2) return "";
 
     // Шрифт ставим явно: мерим тем же, которым будем рисовать.
-    M5.Display.setFont(ui::font());
+    M5.Display.setFont(f ? f : ui::font());
 
     if (M5.Display.textWidth(text) <= room) return text;
 
@@ -126,6 +141,103 @@ inline const char* fit_width(const char* text, int room, char* scratch, size_t s
 
     scratch[0] = '\0';
     return scratch;
+}
+
+// --- Виджеты темы -----------------------------------------------------------
+//
+// Все виджеты рисуют только свою область и не трогают остальной экран: ими
+// пользуются и полная перерисовка, и точечная. Скруглённые подложки требуют
+// затирания всей прежней области (включая «уголки») — это обязанность
+// вызывающего, как и раньше с `fillRect`.
+
+/// Скруглённая залитая поверхность (карточка, плашка, кнопка).
+inline void surface(int x, int y, int w, int h, uint16_t color, int radius = 8)
+{
+    if (w <= 0 || h <= 0) return;
+    M5.Display.fillRoundRect(x, y, w, h, radius, color);
+}
+
+/// Скруглённая поверхность с рамкой в один пиксель.
+inline void card(int x, int y, int w, int h, uint16_t fill, uint16_t border, int radius = 8)
+{
+    if (w <= 0 || h <= 0) return;
+    M5.Display.fillRoundRect(x, y, w, h, radius, fill);
+    M5.Display.drawRoundRect(x, y, w, h, radius, border);
+}
+
+/// Подложка выбранной строки: скруглённая плашка и акцентная полоса слева.
+///
+/// Полоса — вместо прежнего маркера `>`: она не занимает колонку текста и
+/// читается даже на цветном фоне. При снятии выбора вызывающий обязан залить
+/// прежнюю область фоном целиком — иначе останутся «уголки» плашки.
+inline void selection(int x, int y, int w, int h, uint16_t fill = theme::kAccentSoft, uint16_t bar = theme::kAccent)
+{
+    if (w <= 0 || h <= 0) return;
+    M5.Display.fillRoundRect(x, y, w, h, 6, fill);
+    const int bar_w = 3;
+    const int inset = 5;
+    if (h > inset * 2) M5.Display.fillRoundRect(x, y + inset, bar_w, h - inset * 2, 1, bar);
+}
+
+/// Стереть подложку выбранной строки: залить её область фоном.
+inline void clear_selection(int x, int y, int w, int h, uint16_t bg = theme::kBg)
+{
+    if (w <= 0 || h <= 0) return;
+    M5.Display.fillRect(x, y, w, h, bg);
+}
+
+/// Заголовок экрана: крупный кегль и акцентная полоска слева.
+///
+/// `right_limit` — докуда заголовок имеет право занимать строку (обычно до
+/// трея или до правой подписи). Длинный заголовок обрезается по этой границе
+/// с многоточием тем же шрифтом, которым рисуется.
+///
+/// Строка заголовка живёт в верхней полосе до `kTrayH`, поэтому высоты 24 px
+/// хватает: `efontJA_24` занимает 24 px и не залезает на контент, когда тот
+/// начинается с 48–84.
+inline void header(const char* title, int x, int y, int right_limit, uint16_t fg = theme::kText)
+{
+    if (title == nullptr || title[0] == '\0') return;
+    // Акцентная полоска слева от названия: 4×22, скруглённая.
+    M5.Display.fillRoundRect(x, y + 1, 4, 22, 2, theme::kAccent);
+    char buf[160];
+    const int room = right_limit - (x + 14);
+    const char* shown = fit_width(title, room, buf, sizeof(buf), font_big());
+    text(shown, x + 14, y - 2, fg, theme::kBg, font_big());
+}
+
+/// Бейдж: короткая подпись на скруглённой плашке (роль, статус, метка).
+inline void badge(const char* label, int x, int y, uint16_t fg, uint16_t bg)
+{
+    if (label == nullptr || label[0] == '\0') return;
+    M5.Display.setFont(ui::font());
+    const int w = M5.Display.textWidth(label) + 14;
+    const int h = 20;
+    M5.Display.fillRoundRect(x, y, w, h, 6, bg);
+    ui::text(label, x + 7, y + 2, fg, bg);
+}
+
+/// Тонкий разделитель по ширине области.
+inline void divider_h(int x, int y, int w, uint16_t color = theme::kBorder)
+{
+    if (w <= 0) return;
+    M5.Display.drawFastHLine(x, y, w, color);
+}
+
+/// Вертикальный разделитель.
+inline void divider_v(int x, int y, int h, uint16_t color = theme::kBorder)
+{
+    if (h <= 0) return;
+    M5.Display.drawFastVLine(x, y, h, color);
+}
+
+/// Скроллбар: дорожка и ползунок со скруглёнными концами.
+inline void scrollbar(int x, int y, int w, int h, int thumb_y, int thumb_h, uint16_t track = theme::kTrack,
+    uint16_t thumb = theme::kTextFaint)
+{
+    if (w <= 0 || h <= 0) return;
+    M5.Display.fillRoundRect(x, y, w, h, w / 2, track);
+    if (thumb_h > 0) M5.Display.fillRoundRect(x, thumb_y, w, thumb_h, w / 2, thumb);
 }
 
 }  // namespace ui

@@ -21,6 +21,7 @@
 
 #include "ui/draw.h"
 #include "ui/softkeyboard.h"
+#include "ui/theme.h"
 #include "ui/tray.h"
 
 namespace ui {
@@ -46,10 +47,9 @@ constexpr int kValuePad = 24;
 constexpr int kDividerAfter = 6;
 constexpr int kDividerGap = 26;
 
-constexpr uint16_t kColorLabel = TFT_DARKGRAY;
-constexpr uint16_t kColorValue = TFT_LIGHTGRAY;
-constexpr uint16_t kColorFaint = TFT_DARKGRAY;
-constexpr uint16_t kColorFrame = 0x18E3;
+constexpr uint16_t kColorLabel = theme::kTextFaint;
+constexpr uint16_t kColorValue = theme::kTextDim;
+constexpr uint16_t kColorFaint = theme::kTextFaint;
 /// Пустое значение — не ошибка, но и не данные: «—» читается как «нет», а
 /// пустая строка рядом с подписью выглядела бы обрезанной.
 constexpr const char* kEmpty = "—";
@@ -67,6 +67,7 @@ constexpr const char* kLabels[] = {
     "PSRAM",
     "SD-карта",
     "Клавиатура",
+    "Сопроцессор C6",
     "Сеть",
 };
 
@@ -85,7 +86,8 @@ const char* field_at(const AboutScreen::Info& i, int idx)
     case 7: return i.psram;
     case 8: return i.sd_card;
     case 9: return i.keyboard;
-    case 10: return i.wifi;
+    case 10: return i.c6;
+    case 11: return i.wifi;
     default: return "";
     }
 }
@@ -109,7 +111,7 @@ void draw_row(int idx, const AboutScreen::Info& info)
 {
     const int y = row_y(idx);
     const int right = ui::tray_left_edge(M5.Display.width());
-    M5.Display.fillRect(kMargin, y - 4, right - kMargin, kRowH - 2, TFT_BLACK);
+    M5.Display.fillRect(kMargin, y - 4, right - kMargin, kRowH - 2, ui::theme::kBg);
 
     ui::text(kLabels[idx], kMargin, y, kColorLabel);
 
@@ -175,12 +177,12 @@ void AboutScreen::draw()
     if (_redraw_all) {
         _redraw_all = false;
 
-        M5.Display.fillScreen(TFT_BLACK);
-        ui::text("О программе", kMargin, kTitleY, TFT_WHITE);
+        M5.Display.fillScreen(ui::theme::kBg);
+        ui::header("О программе", kMargin, kTitleY - 2, ui::tray_left_edge(M5.Display.width()));
         ui::draw_tray(M5.Display.width());
 
         const int right = ui::tray_left_edge(M5.Display.width());
-        M5.Display.drawFastHLine(kMargin, divider_y(), right - kMargin - kValuePad, kColorFrame);
+        ui::divider_h(kMargin, divider_y(), right - kMargin - kValuePad);
         const ui::SoftAction a[] = {
             ui::soft_action_special("Назад", keymap::Special::Escape), ui::soft_action_ctrl("Меню", 'm')};
         if (ui::soft_hints(a, 2, false))

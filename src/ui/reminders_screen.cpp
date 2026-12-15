@@ -21,6 +21,7 @@
 
 #include "ui/draw.h"
 #include "ui/softkeyboard.h"
+#include "ui/theme.h"
 #include "ui/tray.h"
 #include "util/text_edit.h"
 
@@ -58,13 +59,12 @@ int scrollbar_x()
     return M5.Display.width() - kScrollW;
 }
 
-constexpr uint16_t kColorSelected = 0x0320;  // тёмно-зелёный
-constexpr uint16_t kColorDim = TFT_LIGHTGRAY;
-constexpr uint16_t kColorFaint = TFT_DARKGRAY;
-constexpr uint16_t kColorBad = TFT_ORANGE;
-constexpr uint16_t kColorDue = TFT_YELLOW;
-constexpr uint16_t kColorDone = 0x7BEF;  // серый: сделано
-constexpr uint16_t kColorFrame = 0x18E3;
+constexpr uint16_t kColorDim = theme::kTextDim;
+constexpr uint16_t kColorFaint = theme::kTextFaint;
+constexpr uint16_t kColorBad = theme::kDanger;
+constexpr uint16_t kColorDue = theme::kWarn;
+constexpr uint16_t kColorDone = theme::kTextFaint;
+constexpr uint16_t kColorFrame = theme::kBorder;
 
 bool is_char(const hw::KeyEvent& ev)
 {
@@ -1043,7 +1043,7 @@ void RemindersScreen::draw()
         // Экран мог показывать чат с полем ввода и статусом. Чистим целиком
         // один раз при входе: перечислить все щели между областями можно, но
         // одна забытая полоска останется висеть чужим текстом.
-        M5.Display.fillScreen(TFT_BLACK);
+        M5.Display.fillScreen(ui::theme::kBg);
         _need_clear = false;
         _redraw_all = true;
     }
@@ -1107,7 +1107,7 @@ void RemindersScreen::draw()
 
 void RemindersScreen::draw_header()
 {
-    M5.Display.fillRect(0, 0, M5.Display.width(), kListY - 4, TFT_BLACK);
+    M5.Display.fillRect(0, 0, M5.Display.width(), kListY - 4, ui::theme::kBg);
 
     const size_t total = _store != nullptr ? _store->list().count : 0;
     const size_t due = due_count();
@@ -1129,12 +1129,24 @@ void RemindersScreen::draw_header()
     }
 
     const bool highlight = (_mode == Mode::List && due > 0);
-    ui::text(title, kMargin, kTitleY, highlight ? kColorDue : TFT_WHITE);
+    const int right_edge = ui::tray_left_edge(M5.Display.width());
+    reminder::Moment clock_probe{};
+    const bool no_clock = !now(&clock_probe);
+
+    // Правая подпись «часы не выставлены» прижата к трею; заголовок получает
+    // место строго до неё, а не до края экрана, и обрезается внутри ui::header
+    // уже своим шрифтом.
+    const char* clock_hint = "часы не выставлены";
+    int clock_reserve = 0;
+    if (no_clock) {
+        M5.Display.setFont(ui::font());
+        clock_reserve = M5.Display.textWidth(clock_hint) + 16;
+    }
+    ui::header(title, kMargin, kTitleY - 1, right_edge - clock_reserve, highlight ? kColorDue : theme::kText);
 
     // Часы не выставлены — напоминания не сработают, и молчать об этом нельзя.
-    reminder::Moment current{};
-    if (!now(&current)) {
-        ui::text_right("часы не выставлены", M5.Display.width() - kMargin - 90, kTitleY, kColorBad);
+    if (no_clock) {
+        ui::text_right(clock_hint, right_edge, kTitleY + 2, kColorBad);
     }
 
     ui::draw_tray(M5.Display.width());
@@ -1153,7 +1165,7 @@ void RemindersScreen::draw_list()
     // прежнего списка.
     if (rows < visible_rows()) {
         const int from = kListY + rows * kRowH;
-        M5.Display.fillRect(0, from, scrollbar_x(), kListY + visible_rows() * kRowH - from, TFT_BLACK);
+        M5.Display.fillRect(0, from, scrollbar_x(), kListY + visible_rows() * kRowH - from, ui::theme::kBg);
     }
 
     // Пустой список: не пустая область, а объяснение, что делать.
@@ -1246,10 +1258,9 @@ void RemindersScreen::draw_row(int row, bool fill_bg)
     const bool sel = (idx == _selected);
     const int y = kListY + row * kRowH;
 
-    if (fill_bg) M5.Display.fillRect(0, y, scrollbar_x(), kRowH, TFT_BLACK);
-    if (sel) M5.Display.fillRect(kMargin - 6, y, M5.Display.width() - 2 * kMargin + 12, kRowH - 2, kColorSelected);
-
-    ui::text(sel ? ">" : " ", kMargin, y, sel ? TFT_YELLOW : kColorFaint);
+    if (fill_bg) M5.Display.fillRect(0, y, scrollbar_x(), kRowH, theme::kBg);
+    if (sel) ui::selection(kMargin - 6, y + 1, M5.Display.width() - 2 * kMargin, kRowH - 3);
+    const uint16_t bg = sel ? theme::kAccentSoft : theme::kBg;
 
     // Столбец состояния, потом дата, потом текст. Ширины фиксированные, чтобы
     // строки не «плясали». У даты с временем и повтором («15.03.2027 14:30 ·
@@ -1276,7 +1287,7 @@ void RemindersScreen::draw_row(int row, bool fill_bg)
     } else if (have_today && days_left <= 7) {
         // На этой неделе — заметнее, чем «через 40 дней»: неделя это то, что
         // человек ещё может спланировать.
-        state_color = TFT_WHITE;
+        state_color = theme::kText;
     }
 
     constexpr int kStateX = kMargin + 18;
@@ -1284,19 +1295,19 @@ void RemindersScreen::draw_row(int row, bool fill_bg)
     // Самый длинный срок: «15.03.2027 14:30 · каждые 3650 дн.» — 272 px.
     // Плюс 16 px запаса на обрезку и отступ до текста напоминания.
     constexpr int kDueW = 304;
-    ui::text(ui::fit_width(state, kStateW - 8, _scratch, sizeof(_scratch)), kStateX, y, state_color);
+    ui::text(ui::fit_width(state, kStateW - 8, _scratch, sizeof(_scratch)), kStateX, y, state_color, bg);
 
     const int due_x = kStateX + kStateW;
     char due[48];
     reminder::due_text(item, due, sizeof(due));
-    ui::text(
-        ui::fit_width(due, kDueW - 16, _scratch, sizeof(_scratch)), due_x, y, item.archived ? kColorDone : kColorFaint);
+    ui::text(ui::fit_width(due, kDueW - 16, _scratch, sizeof(_scratch)), due_x, y,
+        item.archived ? kColorDone : kColorFaint, bg);
 
     const int text_x = due_x + kDueW;
     const int text_room = M5.Display.width() - kMargin - text_x;
     const uint16_t text_color =
-        item.archived ? kColorDone : (have_today && st == reminder::State::Overdue ? TFT_WHITE : kColorDim);
-    ui::text(ui::fit_width(item.text, text_room, _scratch, sizeof(_scratch)), text_x, y, text_color);
+        item.archived ? kColorDone : (have_today && st == reminder::State::Overdue ? theme::kText : kColorDim);
+    ui::text(ui::fit_width(item.text, text_room, _scratch, sizeof(_scratch)), text_x, y, text_color, bg);
 }
 
 void RemindersScreen::draw_scrollbar()
@@ -1307,10 +1318,8 @@ void RemindersScreen::draw_scrollbar()
 
     // Столбец полосы чистим всегда: после прокрутки ползунок с прежнего места
     // остался бы висеть, если полоса стала не нужна.
-    M5.Display.fillRect(x, track_top, kScrollW, track_h, TFT_BLACK);
+    M5.Display.fillRect(x, track_top, kScrollW, track_h, theme::kBg);
     if (_order_count <= static_cast<size_t>(visible_rows())) return;
-
-    M5.Display.fillRect(x, track_top, kScrollW, track_h, kColorFrame);
 
     int thumb_h = static_cast<int>(static_cast<long>(track_h) * visible_rows() / static_cast<long>(_order_count));
     if (thumb_h < 20) thumb_h = 20;
@@ -1319,11 +1328,18 @@ void RemindersScreen::draw_scrollbar()
     const int max_first = static_cast<int>(_order_count) - visible_rows();
     const int thumb_y = track_top + (max_first > 0 ? travel * _first / max_first : 0);
 
-    M5.Display.fillRect(x, thumb_y, kScrollW, thumb_h, kColorDim);
+    ui::scrollbar(x, track_top, kScrollW, track_h, thumb_y, thumb_h);
 }
 
 void RemindersScreen::draw_form()
 {
+    // Форму рисуем заново при каждом изменении, в том числе при переходе
+    // стрелкой между полями. Прежняя скруглённая подсветка выходит за карточку
+    // на 4 px, и карточка нового поля её не закроет — остались бы «уголки».
+    // В наборе текста (CreateText) поля выбора нет, поэтому там чистим только
+    // строку ввода ниже, а не весь экран: иначе мерцало бы на каждой букве.
+    if (_mode != Mode::CreateText) ui::soft_clear(kListY);
+
     int y = kListY + 8;
 
     if (_mode == Mode::CreateText) {
@@ -1338,12 +1354,12 @@ void RemindersScreen::draw_form()
         // Строку поля заливаем перед текстом: при Backspace новый текст короче
         // прежнего, и его хвост остался бы висеть справа от каретки. Текст
         // рисуется поверх старого, но закрашивает только свои глифы.
-        M5.Display.fillRect(kMargin, y - 4, M5.Display.width() - 2 * kMargin, 26, TFT_BLACK);
+        M5.Display.fillRect(kMargin, y - 4, M5.Display.width() - 2 * kMargin, 26, ui::theme::kBg);
 
         char shown[kMaxText + 2];
         snprintf(shown, sizeof(shown), "%s|", _text);
         ui::text(ui::fit_width(shown, M5.Display.width() - 2 * kMargin - 8, _scratch, sizeof(_scratch)), kMargin + 4, y,
-            TFT_WHITE);
+            theme::kText);
 
         y += 44;
         ui::text("Например: почистить фильтр очистителя воздуха", kMargin, y, kColorFaint);
@@ -1369,8 +1385,8 @@ void RemindersScreen::draw_form()
 
     for (int i = 0; i < 3; ++i) {
         const bool active = (_field == fields[i]);
-        if (active) M5.Display.fillRect(x - 4, y - 4, field_w + 8, field_h + 8, kColorSelected);
-        M5.Display.drawRect(x, y, field_w, field_h, active ? TFT_YELLOW : kColorFrame);
+        if (active) ui::selection(x - 4, y - 4, field_w + 8, field_h + 8);
+        ui::card(x, y, field_w, field_h, theme::kSurface, active ? theme::kWarn : kColorFrame, 8);
 
         char val[16];
         if (fields[i] == Field::Year) {
@@ -1378,7 +1394,7 @@ void RemindersScreen::draw_form()
         } else {
             snprintf(val, sizeof(val), "%02d", vals[i]);
         }
-        ui::text(val, x + 10, y + 8, active ? TFT_YELLOW : TFT_WHITE);
+        ui::text(val, x + 10, y + 8, active ? theme::kWarn : theme::kText, theme::kSurface);
         ui::text(labels[i], x + field_w + 12, y + 8, active ? kColorDim : kColorFaint);
         x += field_w + 110;
     }
@@ -1389,9 +1405,10 @@ void RemindersScreen::draw_form()
     y += field_h + 18;
     {
         const bool active = (_field == Field::TimeOn);
-        if (active) M5.Display.fillRect(kMargin - 4, y - 4, 228, field_h + 8, kColorSelected);
-        M5.Display.drawRect(kMargin, y, 220, field_h, active ? TFT_YELLOW : kColorFrame);
-        ui::text(_has_time ? "время" : "весь день", kMargin + 10, y + 8, active ? TFT_YELLOW : TFT_WHITE);
+        if (active) ui::selection(kMargin - 4, y - 4, 228, field_h + 8);
+        ui::card(kMargin, y, 220, field_h, theme::kSurface, active ? theme::kWarn : kColorFrame, 8);
+        ui::text(_has_time ? "время" : "весь день", kMargin + 10, y + 8, active ? theme::kWarn : theme::kText,
+            theme::kSurface);
         ui::text("↑↓ — переключить", kMargin + 232, y + 8, active ? kColorDim : kColorFaint);
 
         if (_has_time) {
@@ -1402,11 +1419,11 @@ void RemindersScreen::draw_form()
             const char* tlabels[2] = {"час", "мин"};
             for (int i = 0; i < 2; ++i) {
                 const bool tactive = (_field == tfields[i]);
-                if (tactive) M5.Display.fillRect(tx - 4, y - 4, time_w + 8, field_h + 8, kColorSelected);
-                M5.Display.drawRect(tx, y, time_w, field_h, tactive ? TFT_YELLOW : kColorFrame);
+                if (tactive) ui::selection(tx - 4, y - 4, time_w + 8, field_h + 8);
+                ui::card(tx, y, time_w, field_h, theme::kSurface, tactive ? theme::kWarn : kColorFrame, 8);
                 char val[8];
                 snprintf(val, sizeof(val), "%02d", tvals[i]);
-                ui::text(val, tx + 10, y + 8, tactive ? TFT_YELLOW : TFT_WHITE);
+                ui::text(val, tx + 10, y + 8, tactive ? theme::kWarn : theme::kText, theme::kSurface);
                 ui::text(tlabels[i], tx + time_w + 10, y + 8, tactive ? kColorDim : kColorFaint);
                 tx += time_w + 76;
             }
@@ -1416,8 +1433,8 @@ void RemindersScreen::draw_form()
     y += field_h + 30;
     {
         const bool active = (_field == Field::Repeat);
-        if (active) M5.Display.fillRect(kMargin - 4, y - 4, 148, field_h + 8, kColorSelected);
-        M5.Display.drawRect(kMargin, y, 140, field_h, active ? TFT_YELLOW : kColorFrame);
+        if (active) ui::selection(kMargin - 4, y - 4, 148, field_h + 8);
+        ui::card(kMargin, y, 140, field_h, theme::kSurface, active ? theme::kWarn : kColorFrame, 8);
 
         char val[32];
         if (_repeat == 0) {
@@ -1425,7 +1442,7 @@ void RemindersScreen::draw_form()
         } else {
             snprintf(val, sizeof(val), "%d дн.", _repeat);
         }
-        ui::text(val, kMargin + 10, y + 8, active ? TFT_YELLOW : TFT_WHITE);
+        ui::text(val, kMargin + 10, y + 8, active ? theme::kWarn : theme::kText, theme::kSurface);
 
         char label[64];
         if (_repeat == 0) {

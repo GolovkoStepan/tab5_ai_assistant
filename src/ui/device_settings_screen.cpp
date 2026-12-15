@@ -15,6 +15,7 @@
 
 #include "ui/draw.h"
 #include "ui/softkeyboard.h"
+#include "ui/theme.h"
 #include "ui/tray.h"
 
 namespace ui {
@@ -32,10 +33,8 @@ constexpr int kErrorY = 480;
 /// Нижняя граница формы: до неё чистим строки.
 constexpr int kRowsBottom = kRowsY + static_cast<int>(DeviceSettingsScreen::kRowCount) * kRowH;
 
-constexpr uint16_t kColorSelected = 0x0320;  // тёмно-зелёный
-constexpr uint16_t kColorDim = TFT_LIGHTGRAY;
-constexpr uint16_t kColorFaint = TFT_DARKGRAY;
-constexpr uint16_t kColorBad = TFT_ORANGE;
+constexpr uint16_t kColorFaint = theme::kTextFaint;
+constexpr uint16_t kColorBad = theme::kDanger;
 
 /// Буфер подписи значения. Статический: на стеке задачи интерфейса уже живут
 /// другие буферы, а функция вызывается на каждую перерисовку строки.
@@ -405,7 +404,7 @@ void DeviceSettingsScreen::draw()
 
 void DeviceSettingsScreen::draw_all()
 {
-    M5.Display.fillScreen(TFT_BLACK);
+    M5.Display.fillScreen(ui::theme::kBg);
     draw_rows();
     draw_error();
     draw_hints();
@@ -413,8 +412,8 @@ void DeviceSettingsScreen::draw_all()
 
 void DeviceSettingsScreen::draw_rows()
 {
-    M5.Display.fillRect(0, 0, M5.Display.width(), kRowsY, TFT_BLACK);
-    ui::text("Параметры устройства", kMargin, kTitleY, TFT_WHITE);
+    M5.Display.fillRect(0, 0, M5.Display.width(), kRowsY, theme::kBg);
+    ui::header("Параметры устройства", kMargin, kTitleY - 3, ui::tray_left_edge(M5.Display.width()));
     ui::draw_tray(M5.Display.width());
 
     for (size_t i = 0; i < kRowCount; ++i) {
@@ -424,7 +423,7 @@ void DeviceSettingsScreen::draw_rows()
     // Хвост формы: если строк стало меньше (а kRowCount фиксирован), там могла
     // остаться полоска прежнего экрана.
     if (kRowsBottom < kErrorY) {
-        M5.Display.fillRect(0, kRowsBottom, M5.Display.width(), kErrorY - kRowsBottom, TFT_BLACK);
+        M5.Display.fillRect(0, kRowsBottom, M5.Display.width(), kErrorY - kRowsBottom, ui::theme::kBg);
     }
 }
 
@@ -434,8 +433,9 @@ void DeviceSettingsScreen::draw_row(Row r)
     const int y = kRowsY + index * kRowH;
     const bool sel = (r == _selected);
 
-    M5.Display.fillRect(0, y, M5.Display.width(), kRowH, sel ? kColorSelected : TFT_BLACK);
-    if (sel) M5.Display.drawRect(0, y, M5.Display.width() - 1, kRowH - 1, kColorDim);
+    M5.Display.fillRect(0, y, M5.Display.width(), kRowH, theme::kBg);
+    if (sel) ui::selection(kMargin - 6, y + 2, M5.Display.width() - 2 * kMargin + 12, kRowH - 4);
+    const uint16_t bg = sel ? theme::kAccentSoft : theme::kBg;
 
     const char* name = "";
     switch (r) {
@@ -450,15 +450,15 @@ void DeviceSettingsScreen::draw_row(Row r)
     case Row::TtsVolume: name = "Громкость озвучки"; break;
     default: break;
     }
-    ui::text(name, kMargin, y + kLabelY, sel ? TFT_YELLOW : kColorFaint);
+    ui::text(name, kMargin, y + kLabelY, sel ? theme::kWarn : kColorFaint, bg);
 
     row_value(r, g_value, sizeof(g_value));
-    ui::text(g_value, kMargin, y + kValueY, TFT_WHITE);
+    ui::text(g_value, kMargin, y + kValueY, theme::kText, bg);
 
     // Подсказка справа: «← → шаг» на каждой строке — шум, но на выбранной она
     // объясняет, что стрелки работают.
     if (sel) {
-        ui::text_right("← → изменить", M5.Display.width() - kMargin, y + kRowH / 2 - 8, kColorFaint);
+        ui::text_right("← → изменить", M5.Display.width() - kMargin, y + kRowH / 2 - 8, kColorFaint, bg);
     }
 }
 
@@ -468,7 +468,7 @@ void DeviceSettingsScreen::draw_error()
     if (_error[0] == '\0') return;
 
     ui::text(ui::fit_width(_error, M5.Display.width() - 2 * kMargin, g_value, sizeof(g_value)), kMargin, kErrorY,
-        _notice_ok ? TFT_GREEN : kColorBad);
+        _notice_ok ? theme::kSuccess : kColorBad);
 }
 
 void DeviceSettingsScreen::draw_hints()

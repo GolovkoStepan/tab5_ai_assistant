@@ -12,6 +12,7 @@
 #include "app_config.h"
 #include "ui/draw.h"
 #include "ui/softkeyboard.h"
+#include "ui/theme.h"
 #include "ui/tray.h"
 
 namespace ui {
@@ -40,10 +41,9 @@ int visible_rows()
     return (error_y() - 8 - kListY) / kRowH;
 }
 
-constexpr uint16_t kColorSelected = 0x0320;  // тёмно-зелёный
-constexpr uint16_t kColorDim = TFT_LIGHTGRAY;
-constexpr uint16_t kColorBad = TFT_ORANGE;
-constexpr uint16_t kColorFrame = 0x18E3;  // тёмно-серый
+constexpr uint16_t kColorDim = theme::kTextDim;
+constexpr uint16_t kColorBad = theme::kDanger;
+constexpr uint16_t kColorFrame = theme::kBorder;
 
 constexpr int kFieldY = kListY + 44;
 constexpr int kFieldH = 46;
@@ -73,7 +73,7 @@ void WifiScreen::init(hw::WifiManager& wifi, hw::SettingsStore& settings)
 
 void WifiScreen::clear_band(int y, int h)
 {
-    M5.Display.fillRect(0, y, M5.Display.width(), h, TFT_BLACK);
+    M5.Display.fillRect(0, y, M5.Display.width(), h, ui::theme::kBg);
 }
 
 // --- Жизненный цикл ---------------------------------------------------------
@@ -481,7 +481,7 @@ void WifiScreen::draw()
         _redraw_title = _redraw_list = _redraw_field = false;
         _redraw_progress = _redraw_error = _redraw_hints = false;
 
-        M5.Display.fillScreen(TFT_BLACK);
+        M5.Display.fillScreen(ui::theme::kBg);
         draw_title();
         draw_hints();
 
@@ -489,11 +489,11 @@ void WifiScreen::draw()
         case Mode::PowerUp:
             // Надпись честная: подъём драйвера C6 — самая долгая часть входа
             // на этот экран, и молчать про неё нельзя.
-            ui::text("Включаю радио…", kMargin, kListY + 20, TFT_WHITE);
+            ui::text("Включаю радио…", kMargin, kListY + 20, theme::kText);
             ui::text("Подъём драйвера C6 занимает около двух секунд", kMargin, kListY + 48, kColorDim);
             _powerup_shown = true;
             break;
-        case Mode::Scanning: ui::text("Ищу сети…", kMargin, kListY + 20, TFT_WHITE); break;
+        case Mode::Scanning: ui::text("Ищу сети…", kMargin, kListY + 20, theme::kText); break;
         case Mode::List: draw_list(); break;
         case Mode::Password:
             draw_password_frame();
@@ -512,13 +512,17 @@ void WifiScreen::draw()
     if (_redraw_title) {
         _redraw_title = false;
         // Ширина — только до трея: полоса заголовка раньше шла до правого края
-        // и стирала значки при каждом обновлении состояния сети.
-        M5.Display.fillRect(0, kTitleY, ui::tray_left_edge(M5.Display.width()), 32, TFT_BLACK);
+        // и стирала значки при каждом обновлении состояния сети. Высота — с
+        // запасом на крупный шрифт и акцентную полоску (топ начинается выше
+        // kTitleY на 2 px).
+        M5.Display.fillRect(0, 0, ui::tray_left_edge(M5.Display.width()), kListY - 4, ui::theme::kBg);
         draw_title();
     }
     if (_redraw_list) {
         _redraw_list = false;
-        clear_band(kListY - 4, visible_rows() * kRowH + 8);
+        // Выбор первой строки начинается на 5 px выше её текстовой строки,
+        // поэтому полосу чистим с запасом сверху, а не от kListY - 4.
+        clear_band(kListY - 8, visible_rows() * kRowH + 16);
         draw_list();
     }
     if (_redraw_field) {
@@ -541,13 +545,11 @@ void WifiScreen::draw()
 
 void WifiScreen::draw_title()
 {
-    ui::text("Настройка Wi-Fi", kMargin, kTitleY, TFT_WHITE);
-
     if (!_wifi) {
+        ui::header("Настройка Wi-Fi", kMargin, kTitleY - 2, ui::tray_left_edge(M5.Display.width()));
         ui::draw_tray(M5.Display.width());
         return;
     }
-
     // Это экран про Wi-Fi, поэтому имя сети и адрес живут здесь, а не в трее:
     // там значок отвечает только на вопрос «связь есть?», а адрес отнимал
     // место у заголовка всех экранов.
@@ -563,8 +565,23 @@ void WifiScreen::draw_title()
     case hw::WifiManager::State::Idle: snprintf(right, sizeof(right), "Нет сети"); break;
     }
 
-    const uint16_t color = _wifi->connected() ? TFT_GREEN : TFT_CYAN;
-    ui::text_right(right, ui::tray_left_edge(M5.Display.width()), kTitleY, color);
+    const uint16_t color = _wifi->connected() ? theme::kSuccess : theme::kCyan;
+    const int right_edge = ui::tray_left_edge(M5.Display.width());
+
+    // Подпись справа и заголовок слева делят одну строку. Заголовок рисуется
+    // крупным шрифтом, поэтому его ширину меряем тем же кеглем, подпись
+    // обрезаем по остатку, а заголовку отдаём предел до начала подписи.
+    M5.Display.setFont(ui::font_big());
+    const int title_w = M5.Display.textWidth("Настройка Wi-Fi");
+    const int title_left = kMargin + 14;
+    const int min_gap = 12;
+    const int status_room = right_edge - (title_left + title_w + min_gap);
+    char rbuf[128];
+    const char* shown = ui::fit_width(right, status_room > 0 ? status_room : 0, rbuf, sizeof(rbuf));
+    M5.Display.setFont(ui::font());
+    const int shown_w = M5.Display.textWidth(shown);
+    ui::header("Настройка Wi-Fi", kMargin, kTitleY - 2, right_edge - shown_w - min_gap);
+    ui::text_right(shown, right_edge, kTitleY + 2, color);
     ui::draw_tray(M5.Display.width());
 }
 
@@ -572,7 +589,7 @@ void WifiScreen::draw_signal(int x, int y, int rssi)
 {
     const uint8_t level = wifi::signal_level(rssi);
     if (level == 0) {
-        ui::text("×", x, y - 3, TFT_DARKGRAY);
+        ui::text("×", x, y - 3, theme::kTextFaint);
         return;
     }
 
@@ -580,7 +597,7 @@ void WifiScreen::draw_signal(int x, int y, int rssi)
         const int h = 4 + i * 4;
         const int bx = x + i * 5;
         const int by = y + 16 - h;
-        const uint16_t color = i < level ? TFT_GREEN : kColorFrame;
+        const uint16_t color = i < level ? theme::kSuccess : kColorFrame;
         M5.Display.fillRect(bx, by, 4, h, color);
     }
 }
@@ -589,7 +606,7 @@ void WifiScreen::draw_list()
 {
     if (_list.empty()) {
         ui::text("Сетей не найдено", kMargin, kListY + 20, kColorDim);
-        ui::text("Del — искать заново", kMargin, kListY + 48, TFT_DARKGRAY);
+        ui::text("Del — искать заново", kMargin, kListY + 48, theme::kTextFaint);
         return;
     }
 
@@ -605,18 +622,15 @@ void WifiScreen::draw_list()
         const bool sel = (idx == _selected);
         const int y = kListY + i * kRowH;
 
-        if (sel) {
-            M5.Display.fillRect(kMargin - 6, y - 6, M5.Display.width() - 2 * kMargin + 12, kRowH - 2, kColorSelected);
-        }
-
-        ui::text(sel ? ">" : " ", kMargin, y, sel ? TFT_YELLOW : TFT_DARKGRAY);
-        ui::text(net.ssid, kMargin + 20, y, TFT_WHITE);
+        if (sel) ui::selection(kMargin - 6, y - 5, M5.Display.width() - 2 * kMargin + 12, kRowH - 4);
+        const uint16_t bg = sel ? theme::kAccentSoft : theme::kBg;
+        ui::text(net.ssid, kMargin + 4, y, theme::kText, bg);
 
         // Справа: защита и уровень. Столбцы фиксированные, чтобы строки не
         // «плясали».
         char tail[48];
         snprintf(tail, sizeof(tail), "%s  %d дБм", wifi::security_name(net.secure), net.rssi);
-        ui::text_right(tail, M5.Display.width() - kMargin - 40, y, net.secure ? kColorDim : TFT_DARKGRAY);
+        ui::text_right(tail, M5.Display.width() - kMargin - 40, y, net.secure ? kColorDim : theme::kTextFaint, bg);
 
         draw_signal(M5.Display.width() - kMargin - 26, y, net.rssi);
     }
@@ -625,10 +639,9 @@ void WifiScreen::draw_list()
     if (_list.count > visible_rows()) {
         const int track_h = visible_rows() * kRowH;
         const int x = M5.Display.width() - 5;
-        M5.Display.fillRect(x, kListY, 3, track_h, kColorFrame);
         const int thumb_h = track_h * visible_rows() / _list.count;
         const int thumb_y = kListY + (track_h - thumb_h) * first / (_list.count - visible_rows());
-        M5.Display.fillRect(x, thumb_y, 3, thumb_h, TFT_LIGHTGRAY);
+        ui::scrollbar(x, kListY, 3, track_h, thumb_y, thumb_h);
     }
 }
 
@@ -636,22 +649,24 @@ void WifiScreen::draw_password_frame()
 {
     char head[96];
     snprintf(head, sizeof(head), "Пароль для «%s»", _target_ssid);
-    ui::text(head, kMargin, kListY, TFT_WHITE);
+    ui::text(head, kMargin, kListY, theme::kText);
 
-    // Рамка поля ввода.
-    M5.Display.drawRect(kMargin, kFieldY, M5.Display.width() - 2 * kMargin, kFieldH, kColorDim);
+    // Поле ввода — скруглённая карточка с рамкой.
+    ui::card(kMargin, kFieldY, M5.Display.width() - 2 * kMargin, kFieldH, theme::kSurface, theme::kAccent, 10);
 
-    ui::text(
-        "Enter — подключиться · Esc — назад · Ctrl+Space — раскладка", kMargin, kFieldY + kFieldH + 16, TFT_DARKGRAY);
+    ui::text("Enter — подключиться · Esc — назад · Ctrl+Space — раскладка", kMargin, kFieldY + kFieldH + 16,
+        theme::kTextFaint);
     if (_target_secure) {
-        ui::text("Пароль не отображается: 8–63 символа WPA2", kMargin, kFieldY + kFieldH + 44, kColorFrame);
+        ui::text("Пароль не отображается: 8–63 символа WPA2", kMargin, kFieldY + kFieldH + 44, kColorDim);
     }
 }
 
 void WifiScreen::draw_password_field()
 {
-    // Внутренняя область поля.
-    M5.Display.fillRect(kMargin + 2, kFieldY + 2, M5.Display.width() - 2 * kMargin - 4, kFieldH - 4, TFT_BLACK);
+    // Внутренняя область поля (карточка остаётся с рамкой, стираем только
+    // текст прошлого кадра внутри).
+    M5.Display.fillRoundRect(
+        kMargin + 2, kFieldY + 2, M5.Display.width() - 2 * kMargin - 4, kFieldH - 4, 8, theme::kSurface);
 
     // Звёздочки по числу символов: пароль может быть кириллицей, и по байтам
     // он «длиннее», чем выглядит.
@@ -667,11 +682,11 @@ void WifiScreen::draw_password_field()
     // на экране мусорным глифом.
     if (chars > kMaskTail) memcpy(shown, "…", 3);
 
-    ui::text(shown, kMargin + 10, kFieldY + 13, TFT_WHITE);
+    ui::text(shown, kMargin + 10, kFieldY + 13, theme::kText, theme::kSurface);
 
     // Курсор: вертикальная черта за последней звёздочкой.
     const int caret_x = kMargin + 10 + static_cast<int>(show) * 10;
-    M5.Display.fillRect(caret_x, kFieldY + 9, 2, 26, TFT_YELLOW);
+    M5.Display.fillRect(caret_x, kFieldY + 9, 2, 26, theme::kWarn);
 }
 
 void WifiScreen::draw_connecting_text()
@@ -683,7 +698,7 @@ void WifiScreen::draw_connecting_text()
 
     char head[128];
     snprintf(head, sizeof(head), "Подключаюсь к «%s»", name);
-    ui::text(head, kMargin, kListY, TFT_WHITE);
+    ui::text(head, kMargin, kListY, theme::kText);
 
     char sub[96];
     const uint32_t elapsed = _wifi ? _wifi->connect_elapsed_ms() : 0;
@@ -699,13 +714,14 @@ void WifiScreen::draw_progress()
 
     // Полоса перерисовывается целиком: она узкая, 8 px, и это дешевле, чем
     // считать изменившуюся часть.
-    M5.Display.fillRect(kMargin, bar_y, bar_w, 8, TFT_BLACK);
-    M5.Display.drawRect(kMargin, bar_y, bar_w, 8, kColorFrame);
+    M5.Display.fillRoundRect(kMargin, bar_y, bar_w, 8, 4, theme::kTrack);
+    M5.Display.drawRoundRect(kMargin, bar_y, bar_w, 8, 4, kColorFrame);
 
     const uint32_t elapsed = _wifi ? _wifi->connect_elapsed_ms() : 0;
     uint32_t filled = bar_w * elapsed / hw::WifiManager::kConnectTimeoutMs;
     if (filled > static_cast<uint32_t>(bar_w)) filled = bar_w;
-    if (filled > 2) M5.Display.fillRect(kMargin + 1, bar_y + 1, static_cast<int>(filled) - 2, 6, TFT_GREEN);
+    if (filled > 4)
+        M5.Display.fillRoundRect(kMargin + 2, bar_y + 2, static_cast<int>(filled) - 4, 4, 2, theme::kSuccess);
 }
 
 void WifiScreen::draw_error()
@@ -742,8 +758,8 @@ void WifiScreen::draw_hints()
     case Mode::Connecting: hint = "Подключение… · Esc — отменить"; break;
     }
 
-    M5.Display.drawFastHLine(0, ui::kHintY - 8, M5.Display.width(), kColorFrame);
-    ui::text(hint, kMargin, ui::kHintY, TFT_DARKGRAY);
+    ui::divider_h(0, ui::kHintY - 8, M5.Display.width());
+    ui::text(hint, kMargin, ui::kHintY, theme::kTextFaint);
 }
 
 }  // namespace ui

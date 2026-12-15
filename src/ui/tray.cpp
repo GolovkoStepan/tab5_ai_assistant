@@ -8,6 +8,7 @@
 #include <M5Unified.h>
 
 #include "ui/draw.h"
+#include "ui/theme.h"
 
 namespace ui {
 namespace {
@@ -78,15 +79,15 @@ constexpr int kClockGap = 10;
 /// Вертикаль текста: шрифт 16 px в полосе 44 px.
 constexpr int kTextY = (kTrayH - 16) / 2;
 
-// Цвета. Те же, что в ленте чата: зелёный — «всё в порядке», оранжевый —
-// «внимание», тёмно-серый — «неизвестно/нет».
-constexpr uint16_t kColorOk = 0x07E0;
-constexpr uint16_t kColorWarn = TFT_ORANGE;
-constexpr uint16_t kColorFaint = TFT_DARKGRAY;
-constexpr uint16_t kColorText = 0xD69A;
+// Цвета темы: зелёный — «всё в порядке», янтарный — «внимание», приглушённый
+// серо-синий — «неизвестно/нет».
+constexpr uint16_t kColorOk = theme::kSuccess;
+constexpr uint16_t kColorWarn = theme::kWarn;
+constexpr uint16_t kColorFaint = theme::kTextFaint;
+constexpr uint16_t kColorText = theme::kTextDim;
 /// Синий заряда — тот же, что у правого светодиода клавиатуры (Р-024): одно
 /// состояние не должно иметь двух разных цветов на одном устройстве.
-constexpr uint16_t kColorCharge = 0x2D7F;
+constexpr uint16_t kColorCharge = theme::kCharge;
 
 /// Левый край слота часов. Слот фиксированной ширины, прижат к правому краю.
 int clock_x(int screen_w)
@@ -134,7 +135,7 @@ void draw_wifi_bars(int x, int y, uint8_t level, bool connected, bool connecting
         const int h = 3 + i * 3;
         const int bx = x + i * kWifiBarStep;
         const int by = y + kWifiBarH - h;
-        M5.Display.fillRect(bx, by, kWifiBarW, h, i < level ? on : 0x18E3);
+        M5.Display.fillRect(bx, by, kWifiBarW, h, i < level ? on : theme::kTrack);
     }
 }
 
@@ -153,7 +154,7 @@ void draw_battery(int x, int y, int fill, bool charging, bool low)
     }
 
     // Корпус: заливаем фоном, чтобы стереть прошлое заполнение, затем рамка.
-    M5.Display.fillRect(x, y, kBatteryIconW, kBatteryBodyH, TFT_BLACK);
+    M5.Display.fillRect(x, y, kBatteryIconW, kBatteryBodyH, theme::kBg);
     M5.Display.drawRoundRect(x, y, kBatteryBodyW, kBatteryBodyH, 3, body);
 
     // Клемма.
@@ -167,7 +168,7 @@ void draw_battery(int x, int y, int fill, bool charging, bool low)
         // При заряде процента нет, но пустой корпус читался бы как «ноль».
         // Заполняем целиком: так значок говорит «заряд идёт» и не притворяется,
         // что знает уровень.
-        M5.Display.fillRect(x + inset, y + inset, inner_w, inner_h, level);
+        M5.Display.fillRoundRect(x + inset, y + inset, inner_w, inner_h, 2, level);
         return;
     }
 
@@ -179,7 +180,7 @@ void draw_battery(int x, int y, int fill, bool charging, bool low)
 
     int w = inner_w * fill / 100;
     if (w < 1 && fill > 0) w = 1;  // «1 %» не должен выглядеть как пустой
-    if (w > 0) M5.Display.fillRect(x + inset, y + inset, w, inner_h, level);
+    if (w > 0) M5.Display.fillRoundRect(x + inset, y + inset, w, inner_h, 2, level);
 }
 }  // namespace
 
@@ -234,7 +235,7 @@ void clear_tray(int screen_w)
     // Только своя область: левее живёт заголовок экрана, и заливка на всю
     // ширину стирала бы его при каждом обновлении показаний.
     const int x = tray_left_edge(screen_w);
-    M5.Display.fillRect(x, 0, screen_w - x, kTrayH, TFT_BLACK);
+    M5.Display.fillRect(x, 0, screen_w - x, kTrayH, ui::theme::kBg);
 }
 
 void draw_tray(const tray::Info& info, int screen_w)

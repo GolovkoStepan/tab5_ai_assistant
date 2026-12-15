@@ -12,6 +12,7 @@
 #include <stdio.h>
 
 #include "ui/draw.h"
+#include "ui/theme.h"
 #include "version.h"
 
 namespace ui {
@@ -31,7 +32,7 @@ constexpr int kTitleY = 168;
 constexpr int kSubtitleY = 276;
 constexpr int kBarY = 320;
 constexpr int kBarW = 480;
-constexpr int kBarH = 4;
+constexpr int kBarH = 8;
 constexpr int kStepsY = 372;
 constexpr int kStepRowH = 30;
 constexpr int kStepW = 420;
@@ -42,16 +43,11 @@ constexpr int kStepW = 420;
 /// отвечает на вопрос «что за сборка?», а не служит заголовком.
 constexpr int kVersionMargin = 24;
 
-/// Крупный шрифт для названия. В efontJA_24 есть кириллица и цифры (проверено
-/// разбором таблицы глифов), поэтому латиница и русский заголовок набраны
-/// одним шрифтом, без смешивания начертаний.
-constexpr const lgfx::IFont* kBigFont = &lgfx::fonts::efontJA_24;
-
-constexpr uint16_t kColorTitle = TFT_WHITE;
-constexpr uint16_t kColorDim = 0x8410;     // серый: подписи шагов
-constexpr uint16_t kColorFaint = 0x4208;   // тёмно-серый: ожидающие шаги
-constexpr uint16_t kColorAccent = 0x2D7F;  // синий: активный шаг и полоса
-constexpr uint16_t kColorDone = 0x07E0;    // зелёный: выполненный шаг
+constexpr uint16_t kColorTitle = theme::kText;
+constexpr uint16_t kColorDim = theme::kTextDim;      // подписи шагов
+constexpr uint16_t kColorFaint = theme::kTextFaint;  // ожидающие шаги
+constexpr uint16_t kColorAccent = theme::kAccent;    // активный шаг и полоса
+constexpr uint16_t kColorDone = theme::kSuccess;     // выполненный шаг
 
 /// Подписи шагов. Порядок совпадает с enum SplashStep — проверяется ниже.
 constexpr const char* kStepNames[kSplashSteps] = {
@@ -78,27 +74,35 @@ void draw_center(
 {
     M5.Display.setFont(font ? font : ui::font());
     M5.Display.setTextDatum(textdatum_t::top_center);
-    M5.Display.setTextColor(color, TFT_BLACK);
+    M5.Display.setTextColor(color, ui::theme::kBg);
     M5.Display.setTextSize(size);
     M5.Display.drawString(text, center_x, y);
     M5.Display.setTextSize(1);
     M5.Display.setTextDatum(textdatum_t::top_left);
 }
 
-/// Значок состояния шага. `●` рисуется, `✓` есть только в 16 px — поэтому
-/// готовность показывается галочкой, а ожидание — пустым кружком.
-void draw_step_marker(int x, int y, int step, int current)
+/// Значок состояния шага. Кружки и галочка нарисованы примитивами, а не
+/// глифами: в `efontJA_16` `○` и `●` есть, но разной толщины, а `✓` слишком
+/// тонкая; кружок 14 px смотрится ровнее и не зависит от шрифта.
+void draw_step_marker(int cx, int cy, int step, int current)
 {
-    const char* mark = "○";
-    uint16_t color = kColorFaint;
+    constexpr int r = 7;
     if (step < current) {
-        mark = "✓";
-        color = kColorDone;
-    } else if (step == current) {
-        mark = "●";
-        color = kColorAccent;
+        M5.Display.fillCircle(cx, cy, r, kColorDone);
+        // Галочка поверх мятного круга — фоном, чтобы читалась в негативе.
+        M5.Display.setTextDatum(textdatum_t::middle_center);
+        M5.Display.setFont(ui::font());
+        M5.Display.setTextColor(theme::kBg);
+        M5.Display.drawString("✓", cx, cy);
+        M5.Display.setTextDatum(textdatum_t::top_left);
+        return;
     }
-    ui::text(mark, x, y, color);
+    if (step == current) {
+        M5.Display.fillCircle(cx, cy, r, kColorAccent);
+        M5.Display.fillCircle(cx, cy, r - 4, theme::kBg);
+        return;
+    }
+    M5.Display.drawCircle(cx, cy, r - 1, kColorFaint);
 }
 
 /// Строка шага: значок, номер и подпись.
@@ -109,26 +113,29 @@ void draw_step_row(int screen_w, int step, int current)
 
     // Стираем строку целиком: цвет и значок меняются, иначе остался бы хвост
     // прежнего состояния.
-    M5.Display.fillRect(x, row_y, kStepW, kStepRowH, TFT_BLACK);
+    M5.Display.fillRect(x, row_y, kStepW, kStepRowH, ui::theme::kBg);
 
-    draw_step_marker(x, row_y + 1, step, current);
+    const int marker_x = x + 8;
+    const int marker_y = row_y + kStepRowH / 2;
+    draw_step_marker(marker_x, marker_y, step, current);
 
     const bool done = step < current;
     const bool active = step == current;
-    const uint16_t color = done ? kColorDim : (active ? TFT_WHITE : kColorFaint);
-    ui::text(kStepNames[step], x + 28, row_y + 1, color);
+    const uint16_t color = done ? kColorDim : (active ? theme::kText : kColorFaint);
+    ui::text(kStepNames[step], x + 28, row_y + 7, color);
 }
 
-/// Полоса прогресса: дорожка и заполнение по числу пройденных шагов.
+/// Полоса прогресса: скруглённая дорожка и заполнение по числу шагов.
 void draw_progress(int screen_w, int done_steps)
 {
     const int x = (screen_w - kBarW) / 2;
-    M5.Display.fillRect(x, kBarY, kBarW, kBarH, kColorFaint);
+    const int r = kBarH / 2;
+    M5.Display.fillRoundRect(x, kBarY, kBarW, kBarH, r, theme::kTrack);
 
     if (done_steps <= 0) return;
     int w = kBarW * done_steps / kSplashSteps;
-    if (w < 2) w = 2;  // первый шаг должен быть виден, а не нулевой ширины
-    M5.Display.fillRect(x, kBarY, w, kBarH, kColorAccent);
+    if (w < kBarH) w = kBarH;  // скругление не вырождается в точку
+    M5.Display.fillRoundRect(x, kBarY, w, kBarH, r, kColorAccent);
 }
 
 }  // namespace
@@ -138,11 +145,14 @@ void splash_begin(int screen_w, int screen_h)
     const int w = screen_w;
     const int h = screen_h;
 
-    M5.Display.fillScreen(TFT_BLACK);
+    M5.Display.fillScreen(ui::theme::kBg);
 
     // Название. Крупный кегль — единственное место в прошивке, где он нужен:
     // заставка это витрина, а не рабочий экран.
-    draw_center("TAB5", w / 2, kTitleY, kColorTitle, 4.0f, kBigFont);
+    draw_center("TAB5", w / 2, kTitleY, kColorTitle, 4.0f, ui::font_big());
+    // Короткая акцентная плашка под названием — единственное украшение
+    // заставки; она статична и рисуется один раз.
+    M5.Display.fillRoundRect(w / 2 - 32, kSubtitleY - 22, 64, 4, 2, kColorAccent);
     draw_center("карманный ИИ-помощник", w / 2, kSubtitleY, kColorDim, 1.0f);
 
     // Версия в правом нижнем углу. Она нужна не для красоты: когда сборок
@@ -182,7 +192,7 @@ void splash_step(SplashStep step, const char* note)
     // левому краю, и приписка справа ломала бы колонку.
     if (note != nullptr && note[0] != '\0') {
         const int note_y = kStepsY + kSplashSteps * kStepRowH + 8;
-        M5.Display.fillRect(0, note_y, w, 24, TFT_BLACK);
+        M5.Display.fillRect(0, note_y, w, 24, ui::theme::kBg);
         draw_center(note, w / 2, note_y, kColorDim);
     }
 

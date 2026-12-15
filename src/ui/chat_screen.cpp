@@ -20,6 +20,7 @@
 #include "hw/clock.h"
 #include "ui/draw.h"
 #include "ui/softkeyboard.h"
+#include "ui/theme.h"
 #include "ui/tray.h"
 #include "util/audio_gate.h"
 #include "util/chat_history.h"
@@ -149,21 +150,20 @@ constexpr char kPromptNoDate[] =
     " Дата и время устройства сейчас неизвестны: если человек просит напоминание, "
     "попроси назвать срок словами (например, «15 марта» или «через два дня») и не считай его сам.";
 
-constexpr uint16_t kColorUser = TFT_CYAN;
-constexpr uint16_t kColorAssistant = 0x07E0;  // зелёный
-constexpr uint16_t kColorPartial = TFT_ORANGE;
+constexpr uint16_t kColorUser = theme::kCyan;
+constexpr uint16_t kColorAssistant = theme::kSuccess;
+constexpr uint16_t kColorPartial = ui::theme::kWarn;
 
-constexpr uint16_t kColorDim = TFT_LIGHTGRAY;
-constexpr uint16_t kColorFaint = TFT_DARKGRAY;
-constexpr uint16_t kColorFrame = 0x18E3;
+constexpr uint16_t kColorDim = theme::kTextDim;
+constexpr uint16_t kColorFaint = theme::kTextFaint;
 
 // Ошибка и подсказка раньше рисовались одинаково — одна оранжевая строка.
 // Из-за этого отказ сервера («Лимит трат по ключу исчерпан…») читался как
 // обычное «введите вопрос», и владелец не понял, что случилось.
 // Теперь у ошибки тёмно-красная подложка на всю ширину и белый текст: её видно
 // боковым зрением, не вычитывая буквы. Подсказка осталась тихой.
-constexpr uint16_t kColorError = TFT_WHITE;
-constexpr uint16_t kColorErrorBg = 0x7800;  // TFT_MAROON
+constexpr uint16_t kColorError = theme::kText;
+constexpr uint16_t kColorErrorBg = theme::kDangerBg;
 
 /// Подпись роли для ленты.
 const char* role_label(api::Role role, bool partial)
@@ -3199,7 +3199,7 @@ void ChatScreen::draw()
 
 void ChatScreen::draw_all()
 {
-    M5.Display.fillScreen(TFT_BLACK);
+    M5.Display.fillScreen(ui::theme::kBg);
     // После fillScreen на экране пусто: кэш «что уже нарисовано» стал бы
     // враньём, и первая же частичная перерисовка статуса не стёрла бы хвост
     // прежней строки.
@@ -3215,7 +3215,7 @@ void ChatScreen::draw_all()
 
 void ChatScreen::draw_title()
 {
-    M5.Display.fillRect(0, 0, M5.Display.width(), kFeedY - 4, TFT_BLACK);
+    M5.Display.fillRect(0, 0, M5.Display.width(), kFeedY - 4, ui::theme::kBg);
 
     // Состояние сети переехало в трей (правый верхний угол, как в macOS):
     // оно нужно на всех экранах, а не только в чате. Здесь остаётся заголовок
@@ -3223,8 +3223,6 @@ void ChatScreen::draw_title()
     //
     // Уйти в трей и оставить адрес в заголовке значило бы показывать одно и то
     // же дважды — на 1280 px это ещё и отнимало место у названия треда.
-    const int title_room = ui::tray_left_edge(M5.Display.width()) - kMarginX - 16;
-
     char title[96];
     char name[48];
     if (_store->title(name, sizeof(name))) {
@@ -3233,10 +3231,9 @@ void ChatScreen::draw_title()
         snprintf(title, sizeof(title), "Чат · новый тред");
     }
 
-    // Обрезаем по ширине, а не по числу байт: вопрос бывает длинным, а
-    // разрезанная посреди UTF-8 строка дала бы мусорный глиф.
-    static char title_buf[128];
-    ui::text(ui::fit_width(title, title_room, title_buf, sizeof(title_buf)), kMarginX, kTitleY, TFT_WHITE);
+    // Заголовок треда — крупным кеглем с акцентной полоской слева. Обрезка
+    // по ширине до трея — внутри ui::header, тем же шрифтом, которым рисует.
+    ui::header(title, kMarginX, kTitleY - 2, ui::tray_left_edge(M5.Display.width()));
     ui::draw_tray(M5.Display.width());
 }
 
@@ -3248,9 +3245,10 @@ void ChatScreen::draw_scrollbar(size_t total, size_t max_lines)
     const int track_top = kFeedY;
     const int track_h = feed_height();
 
-    M5.Display.fillRect(x, track_top, kScrollW, track_h, kColorFrame);
-
-    if (total <= max_lines) return;  // всё помещается — ползунок не нужен
+    if (total <= max_lines) {
+        ui::scrollbar(x, track_top, kScrollW, track_h, 0, 0);
+        return;  // всё помещается — ползунок не нужен
+    }
 
     // visible/max_scroll — доля треда в окне; остаток трека — длина ползунка.
     int thumb_h = static_cast<int>(static_cast<long>(track_h) * max_lines / total);
@@ -3261,7 +3259,7 @@ void ChatScreen::draw_scrollbar(size_t total, size_t max_lines)
     const size_t offset = max_scroll > _scroll ? max_scroll - _scroll : 0;  // 0 — самый низ
     const int thumb_y = track_top + static_cast<int>(static_cast<long>(travel) * offset / max_scroll);
 
-    M5.Display.fillRect(x, thumb_y, kScrollW, thumb_h, kColorDim);
+    ui::scrollbar(x, track_top, kScrollW, track_h, thumb_y, thumb_h);
 }
 
 void ChatScreen::draw_feed()
@@ -3284,7 +3282,7 @@ void ChatScreen::draw_feed()
     M5.Display.setClipRect(0, kFeedY, feed_w, feed_height());
 
     if (count == 0) {
-        M5.Display.fillRect(0, kFeedY, feed_w, feed_height(), TFT_BLACK);
+        M5.Display.fillRect(0, kFeedY, feed_w, feed_height(), ui::theme::kBg);
         ui::text("Пусто. Наберите вопрос и нажмите Enter.", kTextX, kFeedY + 8, kColorFaint);
         M5.Display.clearClipRect();
         _feed_valid = false;
@@ -3305,7 +3303,7 @@ void ChatScreen::draw_feed()
 
     const chatview::Window win = chatview::compute(_line_counts, count, max_lines, _scroll);
     if (win.first_msg < 0) {
-        M5.Display.fillRect(0, kFeedY, feed_w, feed_height(), TFT_BLACK);
+        M5.Display.fillRect(0, kFeedY, feed_w, feed_height(), ui::theme::kBg);
         M5.Display.clearClipRect();
         _feed_valid = false;
         return;
@@ -3394,7 +3392,7 @@ void ChatScreen::paint_feed(const chatview::Window& win, int band_top, int band_
     if (band_top < y) {
         const int from = band_top > kFeedY ? band_top : kFeedY;
         const int to = y < band_bottom ? y : band_bottom;
-        if (to > from) M5.Display.fillRect(0, from, feed_w, to - from, TFT_BLACK);
+        if (to > from) M5.Display.fillRect(0, from, feed_w, to - from, ui::theme::kBg);
     }
 
     int drawn = 0;
@@ -3470,7 +3468,7 @@ void ChatScreen::paint_feed(const chatview::Window& win, int band_top, int band_
     // последние 4 px оставались бы от прошлого кадра.
     if (band_bottom > y) {
         const int from = y > band_top ? y : band_top;
-        if (band_bottom > from) M5.Display.fillRect(0, from, feed_w, band_bottom - from, TFT_BLACK);
+        if (band_bottom > from) M5.Display.fillRect(0, from, feed_w, band_bottom - from, ui::theme::kBg);
     }
 }
 
@@ -3481,43 +3479,49 @@ void ChatScreen::paint_row(int y, int feed_w, const char* text, int text_x, uint
     // пусто: панель TAB5 сканирует единственный фреймбуфер, поэтому такая
     // заливка видна как чёрная волна. Построчно пустой остаётся одна строка
     // на пару миллисекунд — глаз этого не замечает.
-    M5.Display.fillRect(0, y, feed_w, kLineH, TFT_BLACK);
+    M5.Display.fillRect(0, y, feed_w, kLineH, ui::theme::kBg);
 
     // Фон под каждым глифом не нужен: строка уже залита. Это почти вдвое
     // дешевле (на кадр ленты 125 мс против 222).
     ui::text_plain(text, text_x, y, fg);
 
     // Маркер ставим и у продолжений: видно, где кончается чужое сообщение и
-    // начинается следующее.
-    M5.Display.fillRect(kMarginX, y, kBarW, kLineH, bar_color);
+    // начинается следующее. Скруглённая полоска, а не прямоугольник.
+    M5.Display.fillRoundRect(kMarginX, y + 2, kBarW, kLineH - 4, kBarW / 2, bar_color);
 }
 
 void ChatScreen::draw_input_field()
 {
-    M5.Display.fillRect(0, input_y() - 6, M5.Display.width(), kInputH + 12, TFT_BLACK);
-    M5.Display.drawRect(kMarginX, input_y(), M5.Display.width() - 2 * kMarginX, kInputH, kColorFrame);
+    // Поле ввода — скруглённая поверхность с рамкой. Цвет рамки говорит о
+    // режиме: обычный — нейтральная, подтверждение/голос — янтарная.
+    const bool busy = _mode == Mode::Confirming || _mode == Mode::Recording || _mode == Mode::Transcribing ||
+                      _mode == Mode::Speaking || _mode == Mode::Searching;
+    const uint16_t field_border = busy ? theme::kWarn : theme::kBorder;
+    M5.Display.fillRect(0, input_y() - 6, M5.Display.width(), kInputH + 12, theme::kBg);
+    ui::card(kMarginX, input_y(), M5.Display.width() - 2 * kMarginX, kInputH, theme::kSurface, field_border, 10);
 
     const int text_y = input_y() + (kInputH - 16) / 2;
     const int text_x = kMarginX + 10;
     const int room = M5.Display.width() - 2 * kMarginX - 30;
 
     if (_input_len == 0) {
+        const uint16_t bg = theme::kSurface;
         if (_mode == Mode::Idle) {
-            ui::text("Вопрос…  (Ctrl+E — голосом)", text_x, text_y, kColorFaint);
+            ui::text("Вопрос…  (Ctrl+E — голосом)", text_x, text_y, kColorFaint, bg);
         } else if (_mode == Mode::Confirming) {
-            ui::text("Подтвердите удаление: Enter или Esc", text_x, text_y, kColorPartial);
+            ui::text("Подтвердите удаление: Enter или Esc", text_x, text_y, kColorPartial, bg);
         } else if (_mode == Mode::Searching) {
-            ui::text("Ищу в интернете · Esc — прервать", text_x, text_y, kColorPartial);
+            ui::text("Ищу в интернете · Esc — прервать", text_x, text_y, kColorPartial, bg);
         } else if (_mode == Mode::Recording) {
             // Здесь не уровень (он в строке статуса), а что делать дальше:
             // человек смотрит на поле, набирая, и подсказка должна быть там.
-            ui::text("Говорите · Ctrl+E — остановить и распознать · Esc — отмена", text_x, text_y, kColorPartial);
+            ui::text("Говорите · Ctrl+E — остановить и распознать · Esc — отмена", text_x, text_y, kColorPartial, bg);
         } else if (_mode == Mode::Transcribing) {
-            ui::text("Распознаю запись · Esc — прервать", text_x, text_y, kColorPartial);
+            ui::text("Распознаю запись · Esc — прервать", text_x, text_y, kColorPartial, bg);
         } else if (_mode == Mode::Speaking) {
-            ui::text("Говорю ответ · Esc — остановить", text_x, text_y, kColorPartial);
+            ui::text("Говорю ответ · Esc — остановить", text_x, text_y, kColorPartial, bg);
         } else {
-            ui::text("Ждите ответа · Esc — прервать", text_x, text_y, kColorFaint);
+            ui::text("Ждите ответа · Esc — прервать", text_x, text_y, kColorFaint, bg);
         }
         return;
     }
@@ -3548,11 +3552,11 @@ void ChatScreen::draw_input_field()
         start = p;
     }
 
-    ui::text(_input + start, text_x, text_y, TFT_WHITE);
+    ui::text(_input + start, text_x, text_y, theme::kText, theme::kSurface);
 
     // Курсор в конце ввода.
     const int caret_x = text_x + M5.Display.textWidth(_input + start) + 1;
-    M5.Display.fillRect(caret_x, text_y, 2, 17, TFT_WHITE);
+    M5.Display.fillRect(caret_x, text_y, 2, 17, theme::kText);
 }
 
 void ChatScreen::draw_status()
@@ -3752,11 +3756,11 @@ void ChatScreen::draw_status_line(const char* left, const char* right)
     const int rw = M5.Display.textWidth(rshow);
 
     // Стираем и рисуем только изменившийся кусок. Полная заливка 1280 px на
-    // каждое обновление давала чёрный кадр поверх текста: запись обновляет
+    // каждое обновление давала пустой кадр поверх текста: запись обновляет
     // статус десять раз в секунду, воспроизведение — на каждый процент (та же
     // грабля, что Р-062 в экране обновления).
     //
-    // Текст рисуется ПОВЕРХ старого с чёрным фоном (ui::text закрашивает ячейки
+    // Текст рисуется ПОВЕРХ старого с фоном темы (ui::text закрашивает ячейки
     // глифов), поэтому заливка нужна только под хвостом прежней строки, который
     // новый текст не накрыл. Заливка «всё, потом текст» и была причиной
     // мерцания.
@@ -3768,9 +3772,9 @@ void ChatScreen::draw_status_line(const char* left, const char* right)
     const statusline::Plan tail = statusline::plan(kMarginX, x_right, old_left_w, lw, old_right_w, rw);
 
     if (tail.left_tail.w > 0)
-        M5.Display.fillRect(tail.left_tail.x, status_y(), tail.left_tail.w, kLineH + 2, TFT_BLACK);
+        M5.Display.fillRect(tail.left_tail.x, status_y(), tail.left_tail.w, kLineH + 2, ui::theme::kBg);
     if (tail.right_tail.w > 0)
-        M5.Display.fillRect(tail.right_tail.x, status_y(), tail.right_tail.w, kLineH + 2, TFT_BLACK);
+        M5.Display.fillRect(tail.right_tail.x, status_y(), tail.right_tail.w, kLineH + 2, ui::theme::kBg);
 
     if (rw > 0 && strcmp(rshow, _status_right) != 0) ui::text_right(rshow, x_right, status_y(), kColorFaint);
     if (lw > 0 && strcmp(lshow, _status_left) != 0) ui::text(lshow, kMarginX, status_y(), kColorAssistant);
@@ -3781,9 +3785,11 @@ void ChatScreen::draw_status_line(const char* left, const char* right)
 
 void ChatScreen::draw_error()
 {
-    // Полоса на всю ширину: у ошибки своя подложка, у подсказки — чёрный фон.
-    // Раньше отказ сервера и «введите вопрос» были одной оранжевой строкой.
-    M5.Display.fillRect(0, error_y(), M5.Display.width(), 30, _failed ? kColorErrorBg : TFT_BLACK);
+    // Полоса на всю ширину: у ошибки своя подложка, у подсказки — фон экрана.
+    // Раньше отказ сервера и «введите вопрос» были одной янтарной строкой.
+    // Чистим с запасом вверх: плашка ошибки рисуется с error_y() - 2 и
+    // скруглена, и без запаса над ней осталась бы кайма прежней подложки.
+    M5.Display.fillRect(0, error_y() - 4, M5.Display.width(), 34, theme::kBg);
 
     // Нет ни сообщения, ни ошибки: полоса отдана баннерам. Порядок — по
     // важности для человека здесь и сейчас. Напоминание важнее отсутствия
@@ -3794,9 +3800,9 @@ void ChatScreen::draw_error()
         if (_reminder_banner[0] != '\0') {
             char buf[192];
             const char* shown = ui::fit_width(_reminder_banner, M5.Display.width() - 2 * kMarginX, buf, sizeof(buf));
-            // Жёлтый: это не ошибка, но и не фон. Строка живёт на чёрной
-            // подложке (_failed == false), поэтому обычный `text` подходит.
-            ui::text(shown, kMarginX, error_y(), TFT_YELLOW);
+            // Янтарный: это не ошибка, но и не фон. Строка живёт на фоне
+            // экрана (_failed == false), поэтому обычный `text` подходит.
+            ui::text(shown, kMarginX, error_y(), theme::kWarn);
             return;
         }
 
@@ -3817,10 +3823,12 @@ void ChatScreen::draw_error()
         // по ширине с «…». Начало сохраняется: там суть, что случилось.
         char buf[192];
         const char* shown = ui::fit_width(_error, M5.Display.width() - 2 * kMarginX, buf, sizeof(buf));
-        // text_plain, а не text: у text() под каждым глифом заливается фон
-        // (по умолчанию чёрный). На тёмно-красной полосе это давало чёрные
-        // прямоугольники вокруг букв — проверено на плате счётом пикселей.
-        ui::text_plain(shown, kMarginX, error_y(), kColorError);
+        // Плашка ошибки: скруглённая подложка на всю доступную ширину и текст
+        // без фона под глифами. `text_plain`, а не `text`: у `text` под каждым
+        // глифом заливается фон экрана, и на цветной подложке вокруг букв
+        // появлялись бы прямоугольники — проверено на плате счётом пикселей.
+        ui::surface(kMarginX - 4, error_y() - 2, M5.Display.width() - 2 * (kMarginX - 4), 26, kColorErrorBg, 8);
+        ui::text_plain(shown, kMarginX + 6, error_y(), kColorError);
         return;
     }
 

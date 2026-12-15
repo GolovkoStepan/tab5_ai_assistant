@@ -8,19 +8,20 @@
 #include <string.h>
 
 #include "ui/draw.h"
+#include "ui/theme.h"
 
 namespace ui {
 namespace {
 
-constexpr uint16_t kColorBg = 0x0861;     // фон полной панели
-constexpr uint16_t kColorBarBg = 0x1082;  // фон полосы действий
-constexpr uint16_t kColorKey = 0x2124;    // обычная клавиша
-constexpr uint16_t kColorEdge = 0x39E7;   // рамка
-constexpr uint16_t kColorText = 0xFFFF;
-constexpr uint16_t kColorActive = 0x04BF;  // включённая защёлка
-constexpr uint16_t kColorActiveEdge = 0x2E6A;
-constexpr uint16_t kColorDim = 0x8C71;
-constexpr uint16_t kColorStrip = 0x18E3;
+constexpr uint16_t kColorBg = theme::kSurface;         // фон полной панели
+constexpr uint16_t kColorBarBg = theme::kSurface;      // фон полосы действий
+constexpr uint16_t kColorKey = theme::kSurfaceRaised;  // обычная клавиша
+constexpr uint16_t kColorEdge = theme::kBorder;        // рамка
+constexpr uint16_t kColorText = theme::kText;
+constexpr uint16_t kColorActive = theme::kAccentSoft;  // включённая защёлка
+constexpr uint16_t kColorActiveEdge = theme::kAccent;  // её рамка
+constexpr uint16_t kColorDim = theme::kTextDim;
+constexpr uint16_t kColorStrip = theme::kSurface;
 
 /// Поля кнопки под подпись и наименьшая ширина: в «←» толщиной 12 px не
 /// попасть, а «/» — один символ.
@@ -147,7 +148,7 @@ void soft_clear(int y)
 {
     const int bottom = soft_bottom();
     if (y >= bottom) return;
-    M5.Display.fillRect(0, y, M5.Display.width(), bottom - y, TFT_BLACK);
+    M5.Display.fillRect(0, y, M5.Display.width(), bottom - y, ui::theme::kBg);
 }
 
 void soft_clear_hints()
@@ -156,7 +157,7 @@ void soft_clear_hints()
     // значит стереть клавиши. Панель и так закроет это место.
     if (soft_keyboard().full()) return;
     const int y = ui::kHintY - 8;
-    M5.Display.fillRect(0, y, M5.Display.width(), M5.Display.height() - y, TFT_BLACK);
+    M5.Display.fillRect(0, y, M5.Display.width(), M5.Display.height() - y, ui::theme::kBg);
 }
 
 bool soft_hints(const SoftAction* actions, uint8_t count, bool allow_full)
@@ -380,7 +381,8 @@ void SoftKeyboard::draw_strip(int y, int h)
         M5.Display.fillRoundRect(ax, btn_y, aw, 24, 3, kColorKey);
         M5.Display.drawRoundRect(ax, btn_y, aw, 24, 3, kColorEdge);
         char scratch[24];
-        ui::text(ui::fit_width(_actions[i].label, aw - 6, scratch, sizeof(scratch)), ax + 5, btn_y + 4, kColorText);
+        ui::text(ui::fit_width(_actions[i].label, aw - 6, scratch, sizeof(scratch)), ax + 5, btn_y + 4, kColorText,
+            kColorKey);
         right = ax - kGap;
     }
     if (_full_allowed) {
@@ -388,7 +390,7 @@ void SoftKeyboard::draw_strip(int y, int h)
         mode_rect(hx, hw);
         M5.Display.fillRoundRect(hx, btn_y, hw, 24, 3, kColorKey);
         M5.Display.drawRoundRect(hx, btn_y, hw, 24, 3, kColorEdge);
-        ui::text(mode_label(_mode), hx + 5, btn_y + 4, kColorDim);
+        ui::text(mode_label(_mode), hx + 5, btn_y + 4, kColorDim, kColorKey);
         right = hx - kGap;
     }
 
@@ -408,7 +410,8 @@ void SoftKeyboard::draw_strip(int y, int h)
         char scratch[128];
         const int ty = y + (h - 16) / 2;
         ui::text(ui::fit_width(left, room, scratch, sizeof(scratch)), state_x(), ty,
-            _status[0] != '\0' ? TFT_ORANGE : (_layout == keymap::Layout::Russian ? TFT_WHITE : kColorDim));
+            _status[0] != '\0' ? ui::theme::kWarn : (_layout == keymap::Layout::Russian ? theme::kText : kColorDim),
+            kColorStrip);
     }
 }
 
@@ -442,7 +445,9 @@ void SoftKeyboard::draw_key(int screen_h, uint8_t row, uint8_t key)
     const bool dim = k.cmd != softkey::Cmd::Char;
 
     M5.Display.setTextDatum(textdatum_t::middle_center);
-    M5.Display.setTextColor(dim ? kColorDim : kColorText);
+    // На включённой защёлке фон тёмно-акцентный, поэтому подпись светлая —
+    // приглушённый цвет на нём читался бы плохо.
+    M5.Display.setTextColor((active || !dim) ? kColorText : kColorDim);
     M5.Display.setFont(big ? &fonts::efontJA_24 : ui::font());
     M5.Display.drawString(shown, x + w / 2, y + h / 2);
     M5.Display.setFont(ui::font());

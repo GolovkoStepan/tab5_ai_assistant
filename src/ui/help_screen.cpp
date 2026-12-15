@@ -16,6 +16,7 @@
 
 #include "ui/draw.h"
 #include "ui/softkeyboard.h"
+#include "ui/theme.h"
 #include "ui/tray.h"
 
 namespace ui {
@@ -31,10 +32,8 @@ constexpr int kRowH = 38;
 constexpr int kLeftW = 470;
 constexpr int kRightX = kLeftW + 40;
 
-constexpr uint16_t kColorSelected = 0x0320;  // тёмно-зелёный
-constexpr uint16_t kColorDim = TFT_LIGHTGRAY;
-constexpr uint16_t kColorFaint = TFT_DARKGRAY;
-constexpr uint16_t kColorFrame = 0x18E3;
+constexpr uint16_t kColorDim = theme::kTextDim;
+constexpr uint16_t kColorFaint = theme::kTextFaint;
 
 /// Пункт меню: подпись, клавиша и что откроется.
 struct Item {
@@ -191,11 +190,11 @@ void HelpScreen::draw()
 {
     if (_redraw_all) {
         _redraw_all = false;
-        M5.Display.fillScreen(TFT_BLACK);
+        M5.Display.fillScreen(theme::kBg);
         draw_rows();
         _drawn_selected = _selected;
 
-        M5.Display.drawFastHLine(0, ui::kHintY - 8, M5.Display.width(), kColorFrame);
+        ui::divider_h(0, ui::kHintY - 8, M5.Display.width());
         // Все подсказки меню — внизу, как на остальных экранах. Раньше
         // «Ctrl+M — закрыть» стояла справа в шапке, то есть на месте трея:
         // подсказка про закрытие оказывалась в том углу, который читают как
@@ -214,7 +213,7 @@ void HelpScreen::draw()
 
 void HelpScreen::draw_rows()
 {
-    ui::text("Меню и команды", kMargin, kTitleY, TFT_WHITE);
+    ui::header("Меню и команды", kMargin, kTitleY - 2, ui::tray_left_edge(M5.Display.width()));
     ui::draw_tray(M5.Display.width());
 
     // Заголовки колонок: без них неясно, что слева можно нажимать, а справа
@@ -225,24 +224,28 @@ void HelpScreen::draw_rows()
     for (int i = 0; i < kItemCount; ++i) {
         const int y = kListY + i * kRowH;
 
-        // Клавиша — отдельной колонкой: так список читается как таблица, и
-        // глазу не надо искать сочетание внутри строки.
-        ui::text(kItems[i].keys, kMargin, y + 6, kColorDim);
-        ui::text(kItems[i].title, kMargin + 100, y + 6, TFT_WHITE);
+        // Клавиша — пилюля на приподнятой поверхности и отдельной колонкой:
+        // так список читается как таблица, и глазу не надо искать сочетание
+        // внутри строки.
+        M5.Display.fillRoundRect(kMargin, y + 6, 88, 26, 8, theme::kSurface);
+        ui::text(kItems[i].keys, kMargin + 10, y + 10, kColorDim, theme::kSurface);
+        ui::text(kItems[i].title, kMargin + 100, y + 10, theme::kText);
     }
 
     // Разделитель колонок: без него правая часть читалась бы как продолжение
     // строк меню.
     const int list_h = kItemCount * kRowH;
-    M5.Display.drawFastVLine(kLeftW, kListY - 8, list_h + 8, kColorFrame);
+    ui::divider_v(kLeftW, kListY - 8, list_h + 8);
 
     int y = kListY;
     for (int s = 0; s < kSectionCount; ++s) {
-        ui::text(kSections[s].title, kRightX, y, TFT_CYAN);
+        // Акцентная полоска перед названием раздела — как у заголовка экрана.
+        M5.Display.fillRoundRect(kRightX, y + 2, 3, 14, 1, theme::kCyan);
+        ui::text(kSections[s].title, kRightX + 10, y, theme::kCyan);
         y += 20;
         for (int l = 0; l < 4; ++l) {
             if (kSections[s].lines[l] == nullptr) break;
-            ui::text(kSections[s].lines[l], kRightX, y, kColorDim);
+            ui::text(kSections[s].lines[l], kRightX + 10, y, kColorDim);
             y += 19;
         }
         // Зазор между разделами — 2, а не 12: разделов шесть, по четыре
@@ -259,9 +262,14 @@ void HelpScreen::draw_selection()
 {
     const auto paint = [this](int row, bool selected) {
         const int y = kListY + row * kRowH;
-        M5.Display.fillRect(0, y, kLeftW, kRowH, selected ? kColorSelected : TFT_BLACK);
-        ui::text(kItems[row].keys, kMargin, y + 6, selected ? TFT_WHITE : kColorDim);
-        ui::text(kItems[row].title, kMargin + 100, y + 6, TFT_WHITE);
+        // Стираем прежнюю строку целиком (включая «уголки» скругления), затем
+        // либо подложку выбора с акцентной полосой, либо просто фон.
+        ui::clear_selection(kMargin - 4, y, kLeftW - kMargin, kRowH);
+        if (selected) ui::selection(kMargin - 4, y + 2, kLeftW - kMargin - 8, kRowH - 4);
+        M5.Display.fillRoundRect(kMargin, y + 6, 88, 26, 8, selected ? theme::kSurfaceRaised : theme::kSurface);
+        ui::text(kItems[row].keys, kMargin + 10, y + 10, selected ? theme::kText : kColorDim,
+            selected ? theme::kSurfaceRaised : theme::kSurface);
+        ui::text(kItems[row].title, kMargin + 100, y + 10, theme::kText, selected ? theme::kAccentSoft : theme::kBg);
     };
 
     // Стираем по нарисованному номеру, а не по предыдущему выбору: между

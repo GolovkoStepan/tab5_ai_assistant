@@ -30,4 +30,20 @@ namespace about {
 /// менялись бы быстрее, чем человек успевает прочитать строку.
 void uptime_label(uint32_t ms, char* out, size_t out_len);
 
+/// Версия прошивки сопроцессора C6 для экрана «О программе».
+///
+/// @param slave_major,major.minor.patch версии прошивки C6; все нули — ещё
+///        неизвестна (Wi-Fi или драйвер C6 не подняты)
+/// @param host_major,major.minor.patch версии хостовой половины ESP-Hosted
+/// @param out     буфер для результата
+/// @param out_len размер буфера, рекомендуется не меньше 64
+///
+/// Примеры: «v2.13.1»; при расхождении major.minor —
+/// «v1.4.1 (хост v2.13.1 — расходятся)» (50 байт без нуля); неизвестная —
+/// «неизвестно (Wi-Fi не поднят)». Совпадение проверяется по major.minor, как
+/// в `hw::C6Updater::update_needed`: patch-версии одного протокола совместимы
+/// (Р-083).
+void c6_version_label(uint32_t slave_major, uint32_t slave_minor, uint32_t slave_patch, uint32_t host_major,
+    uint32_t host_minor, uint32_t host_patch, char* out, size_t out_len);
+
 }  // namespace about

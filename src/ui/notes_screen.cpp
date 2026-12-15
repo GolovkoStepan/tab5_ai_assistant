@@ -22,6 +22,7 @@
 #include "hw/clock.h"
 #include "ui/draw.h"
 #include "ui/softkeyboard.h"
+#include "ui/theme.h"
 #include "ui/tray.h"
 #include "util/list_page.h"
 #include "util/text_layout.h"
@@ -80,12 +81,10 @@ int text_rows()
 /// Ширина полосы прокрутки списка.
 constexpr int kScrollW = 6;
 
-constexpr uint16_t kColorSelected = 0x0320;  // тёмно-зелёный
-constexpr uint16_t kColorDim = TFT_LIGHTGRAY;
-constexpr uint16_t kColorFaint = TFT_DARKGRAY;
-constexpr uint16_t kColorBad = TFT_ORANGE;
-constexpr uint16_t kColorFrame = 0x18E3;
-constexpr uint16_t kColorCaret = TFT_CYAN;
+constexpr uint16_t kColorDim = theme::kTextDim;
+constexpr uint16_t kColorFaint = theme::kTextFaint;
+constexpr uint16_t kColorBad = theme::kDanger;
+constexpr uint16_t kColorCaret = theme::kAccent;
 
 bool is_char(const hw::KeyEvent& ev)
 {
@@ -1028,7 +1027,7 @@ void NotesScreen::draw()
     if (_need_clear) {
         // Экран мог показывать чат: стираем целиком один раз, иначе в щелях
         // между областями останется «Вопрос…» из его поля ввода.
-        M5.Display.fillScreen(TFT_BLACK);
+        M5.Display.fillScreen(ui::theme::kBg);
         _need_clear = false;
     }
 
@@ -1117,7 +1116,7 @@ void NotesScreen::draw_header()
 {
     // До начала списка без зазора: между ними оставалась бы полоска прежнего
     // экрана, заметная на тёмном фоне.
-    M5.Display.fillRect(0, 0, M5.Display.width(), kListY, TFT_BLACK);
+    M5.Display.fillRect(0, 0, M5.Display.width(), kListY, ui::theme::kBg);
 
     static char buf[192];
 
@@ -1127,8 +1126,6 @@ void NotesScreen::draw_header()
 
     if (_mode == Mode::View || _mode == Mode::Edit) {
         const char* title = _meta.title[0] != '\0' ? _meta.title : _rel;
-        const int room = right_edge - kMargin - 260;
-        ui::text(ui::fit_width(title, room, buf, sizeof(buf)), kMargin, kHeaderY, TFT_WHITE);
 
         // Путь — справа: по заголовку не видно, в какой папке документ, а при
         // правке легко забыть, что правишь.
@@ -1136,14 +1133,27 @@ void NotesScreen::draw_header()
         // ставим сами: склейка подряд дала бы «/noteshome/x.md».
         static char path[160];
         snprintf(path, sizeof(path), "%s/%s", cfg::kNotesDir, _rel);
-        ui::text_right(ui::fit_width(path, 240, buf, sizeof(buf)), right_edge, kHeaderY, kColorFaint);
+        // Ширину пути меряем, чтобы заголовок получил всё оставшееся место:
+        // фиксированный правый столбец зря обрезал длинные названия. Но не
+        // даём пути занять больше половины шапки — иначе от заголовка ничего
+        // не останется.
+        const int title_left = kMargin + 14;
+        const int min_gap = 12;
+        const int header_space = right_edge - title_left;
+        const int path_max = header_space > 160 ? header_space / 2 : 160;
+        M5.Display.setFont(ui::font());
+        const int path_full_w = M5.Display.textWidth(path);
+        const char* shown_path = path_full_w <= path_max ? path : ui::fit_width(path, path_max, buf, sizeof(buf));
+        const int path_w = M5.Display.textWidth(shown_path);
+        ui::header(title, kMargin, kHeaderY - 2, right_edge - path_w - min_gap, theme::kText);
+        ui::text_right(shown_path, right_edge, kHeaderY, kColorFaint);
         ui::draw_tray(M5.Display.width());
         return;
     }
 
     if (_mode == Mode::Search) {
         snprintf(buf, sizeof(buf), "Поиск: %s", _query);
-        ui::text(ui::fit_width(buf, right_edge - kMargin, _scratch, sizeof(_scratch)), kMargin, kHeaderY, TFT_WHITE);
+        ui::header(buf, kMargin, kHeaderY - 2, right_edge, theme::kText);
         ui::draw_tray(M5.Display.width());
         return;
     }
@@ -1163,10 +1173,18 @@ void NotesScreen::draw_header()
             snprintf(p, left, " · с %u", static_cast<unsigned>(_page_offset + 1));
         }
     }
-    ui::text(buf, kMargin, kHeaderY, TFT_WHITE);
+    // Список и поиск: заголовок крупным кеглем с акцентной полоской; длинные
+    // варианты («Документы: 60 из 137 · с 61») обрезаются по ширине до трея.
+    const char* sd_hint = "нет SD-карты";
+    int sd_reserve = 0;
+    if (_docs != nullptr && !_docs->ready()) {
+        M5.Display.setFont(ui::font());
+        sd_reserve = M5.Display.textWidth(sd_hint) + 16;
+    }
+    ui::header(buf, kMargin, kHeaderY - 2, right_edge - sd_reserve);
 
     if (_docs != nullptr && !_docs->ready()) {
-        ui::text_right("нет SD-карты", right_edge, kHeaderY, kColorBad);
+        ui::text_right(sd_hint, right_edge, kHeaderY, kColorBad);
     }
 
     ui::draw_tray(M5.Display.width());
@@ -1180,7 +1198,7 @@ void NotesScreen::draw_list()
     // под строкой «Поиск: филь» значило бы выдавать старые результаты за
     // найденные по этому запросу.
     if (_mode == Mode::Search) {
-        M5.Display.fillRect(0, kListY, M5.Display.width(), status_y() - kListY, TFT_BLACK);
+        M5.Display.fillRect(0, kListY, M5.Display.width(), status_y() - kListY, ui::theme::kBg);
         ui::text("Введите запрос и нажмите Enter.", kMargin, kListY + 20, kColorDim);
         ui::text("Ищем по заголовкам и тексту документов.", kMargin, kListY + 48, kColorFaint);
         _drawn_selected = _selected;
@@ -1190,7 +1208,7 @@ void NotesScreen::draw_list()
     }
 
     if (_count == 0) {
-        M5.Display.fillRect(0, kListY, M5.Display.width(), status_y() - kListY, TFT_BLACK);
+        M5.Display.fillRect(0, kListY, M5.Display.width(), status_y() - kListY, ui::theme::kBg);
 
         if (_docs != nullptr && !_docs->ready()) {
             ui::text("SD-карта не видна — архив пуст.", kMargin, kListY + 20, kColorBad);
@@ -1223,7 +1241,7 @@ void NotesScreen::draw_list()
     // сдвиге выбора нельзя.
     if (rows < list_rows()) {
         const int from = kListY + rows * kRowH;
-        M5.Display.fillRect(0, from, M5.Display.width(), status_y() - from, TFT_BLACK);
+        M5.Display.fillRect(0, from, M5.Display.width(), status_y() - from, ui::theme::kBg);
     }
 
     draw_scrollbar();
@@ -1243,34 +1261,37 @@ void NotesScreen::draw_row(int row, bool fill_bg)
     const bool sel = (idx == _selected);
     const int y = kListY + row * kRowH;
 
-    if (fill_bg) M5.Display.fillRect(0, y, scrollbar_x(), kRowH, TFT_BLACK);
+    if (fill_bg) M5.Display.fillRect(0, y, scrollbar_x(), kRowH, ui::theme::kBg);
 
-    if (sel) M5.Display.fillRect(kMargin - 6, y, M5.Display.width() - 2 * kMargin + 12, kRowH - 2, kColorSelected);
+    // Выбор — скруглённая подложка и акцентная полоса слева вместо маркера `>`.
+    if (sel) ui::selection(kMargin - 6, y + 1, M5.Display.width() - 2 * kMargin, kRowH - 3);
 
-    ui::text(sel ? ">" : " ", kMargin, y, sel ? TFT_YELLOW : kColorFaint);
+    // Фон под глифами — подложка выбора или фон экрана: иначе вокруг букв
+    // остались бы прямоугольники другого цвета.
+    const uint16_t bg = sel ? theme::kAccentSoft : theme::kBg;
 
     // Дата обновления — фиксированный столбец, чтобы строки не «плясали».
     // В результатах поиска даты нет: там сниппет важнее.
     if (!_from_search) {
         ui::text(item.updated[0] != '\0' ? item.updated : "—", kMargin + 18, y,
-            item.updated[0] != '\0' ? kColorDim : kColorFaint);
+            item.updated[0] != '\0' ? kColorDim : kColorFaint, bg);
     }
 
     const int title_x = _from_search ? kMargin + 18 : kMargin + 130;
     const char* title = item.title[0] != '\0' ? item.title : item.path;
     const int room = M5.Display.width() - kMargin - title_x;
     static char buf[192];
-    ui::text(ui::fit_width(title, room, buf, sizeof(buf)), title_x, y, TFT_WHITE);
+    ui::text(ui::fit_width(title, room, buf, sizeof(buf)), title_x, y, theme::kText, bg);
 }
 
 void NotesScreen::draw_scrollbar()
 {
     const int x = scrollbar_x();
-    M5.Display.fillRect(x, kListY, kScrollW, list_rows() * kRowH, TFT_BLACK);
-    if (_count <= static_cast<size_t>(list_rows())) return;
-
     const int track_h = list_rows() * kRowH;
-    M5.Display.fillRect(x, kListY, kScrollW, track_h, kColorFrame);
+    // Столбец полосы стираем фоном целиком: скруглённая дорожка не должна
+    // оставлять хвостов от прежней прокрутки.
+    M5.Display.fillRect(x, kListY, kScrollW, track_h, theme::kBg);
+    if (_count <= static_cast<size_t>(list_rows())) return;
 
     int thumb_h = static_cast<int>(static_cast<long>(track_h) * list_rows() / static_cast<long>(_count));
     if (thumb_h < 20) thumb_h = 20;
@@ -1278,7 +1299,7 @@ void NotesScreen::draw_scrollbar()
     const int max_first = static_cast<int>(_count) - list_rows();
     const int travel = track_h - thumb_h;
     const int thumb_y = kListY + (max_first > 0 ? travel * _first / max_first : 0);
-    M5.Display.fillRect(x, thumb_y, kScrollW, thumb_h, kColorDim);
+    ui::scrollbar(x, kListY, kScrollW, track_h, thumb_y, thumb_h);
 }
 
 void NotesScreen::draw_text(bool with_caret)
@@ -1292,7 +1313,7 @@ void NotesScreen::draw_text(bool with_caret)
     // Чистим до строки состояния, а не до последней строки сетки: между ними
     // 8 пикселей, и в них оставались бы обрезки строк списка, из которого
     // документ открыли.
-    M5.Display.fillRect(0, kTextY, M5.Display.width(), status_y() - kTextY, TFT_BLACK);
+    M5.Display.fillRect(0, kTextY, M5.Display.width(), status_y() - kTextY, ui::theme::kBg);
 
     static char line[512];
     for (int i = 0; i < text_rows(); ++i) {
@@ -1305,7 +1326,7 @@ void NotesScreen::draw_text(bool with_caret)
         const size_t len = to > from ? to - from : 0;
         expand_line(_ed.data + from, len, line, sizeof(line));
 
-        ui::text_plain(line, kMargin, kTextY + i * kLineH, with_caret ? TFT_WHITE : kColorDim);
+        ui::text_plain(line, kMargin, kTextY + i * kLineH, with_caret ? theme::kText : kColorDim);
     }
 
     _drawn_scroll = _scroll;
@@ -1330,8 +1351,8 @@ void NotesScreen::draw_text_row(int row)
     expand_line(_ed.data + from, len, line, sizeof(line));
 
     const int y = kTextY + screen_row * kLineH;
-    M5.Display.fillRect(0, y, M5.Display.width(), kLineH, TFT_BLACK);
-    ui::text_plain(line, kMargin, y, _mode == Mode::Edit ? TFT_WHITE : kColorDim);
+    M5.Display.fillRect(0, y, M5.Display.width(), kLineH, ui::theme::kBg);
+    ui::text_plain(line, kMargin, y, _mode == Mode::Edit ? theme::kText : kColorDim);
 }
 
 /// Сдвинуть нарисованное окно текста на `dy` строк.
@@ -1400,8 +1421,8 @@ void NotesScreen::draw_caret()
                 const size_t len = to > from ? to - from : 0;
                 char line[512];
                 expand_line(_ed.data + from, len, line, sizeof(line));
-                M5.Display.fillRect(kMargin, old_y, M5.Display.width() - 2 * kMargin, kLineH, TFT_BLACK);
-                ui::text_plain(line, kMargin, old_y, TFT_WHITE);
+                M5.Display.fillRect(kMargin, old_y, M5.Display.width() - 2 * kMargin, kLineH, ui::theme::kBg);
+                ui::text_plain(line, kMargin, old_y, theme::kText);
             }
         }
     }

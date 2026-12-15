@@ -18,6 +18,7 @@
 
 #include "ui/draw.h"
 #include "ui/softkeyboard.h"
+#include "ui/theme.h"
 #include "ui/tray.h"
 
 namespace ui {
@@ -57,14 +58,13 @@ constexpr int kBarLabelY = 306;
 constexpr int kInfoY = 372;
 constexpr int kRowH = 34;
 
-constexpr uint16_t kColorLabel = TFT_DARKGRAY;
-constexpr uint16_t kColorValue = TFT_LIGHTGRAY;
-constexpr uint16_t kColorFaint = TFT_DARKGRAY;
-constexpr uint16_t kColorFrame = 0x18E3;
-constexpr uint16_t kColorGood = TFT_GREEN;
-constexpr uint16_t kColorBad = TFT_ORANGE;
-constexpr uint16_t kColorWarn = TFT_YELLOW;
-constexpr uint16_t kColorBar = TFT_CYAN;
+constexpr uint16_t kColorLabel = theme::kTextFaint;
+constexpr uint16_t kColorValue = theme::kTextDim;
+constexpr uint16_t kColorFaint = theme::kTextFaint;
+constexpr uint16_t kColorGood = theme::kSuccess;
+constexpr uint16_t kColorBad = theme::kDanger;
+constexpr uint16_t kColorWarn = theme::kWarn;
+constexpr uint16_t kColorBar = theme::kAccent;
 
 /// Область значений не заходит под трей: он есть и на этом экране.
 constexpr int kValuePad = 24;
@@ -190,7 +190,7 @@ uint16_t title_color(OtaScreen::Phase phase)
     case OtaScreen::Phase::Verdict:
     case OtaScreen::Phase::Written: return kColorGood;
     case OtaScreen::Phase::Failed: return kColorBad;
-    default: return TFT_WHITE;
+    default: return theme::kText;
     }
 }
 
@@ -225,9 +225,17 @@ int bar_width()
     return width > 0 ? width : 0;
 }
 
-int bar_filled_for(size_t written, size_t total)
+/// Длина заливки во ВНУТРЕННЕЙ полосе: рамка и зазор съедают по 2 px с каждой
+/// стороны, и заливка на всю ширину вышла бы за правый край при 100 %.
+int bar_inner_width()
 {
     const int width = bar_width();
+    return width > 4 ? width - 4 : 0;
+}
+
+int bar_filled_for(size_t written, size_t total)
+{
+    const int width = bar_inner_width();
     if (width <= 0 || total == 0) return 0;
 
     const unsigned long long frac =
@@ -243,23 +251,25 @@ int bar_filled_for(size_t written, size_t total)
 /// Вкладки вместо двух экранов: выбор версии и выбор файла — это одно решение
 /// «что писать», и разносить его по двум разделам меню значило бы заставлять
 /// помнить, где какой.
-void draw_tabs(OtaScreen::Tab tab, int right)
+void draw_tabs(OtaScreen::Tab tab)
 {
     const int y = kTabsY;
-    // Подчёркивание под активной вкладкой — единственный признак, по которому
-    // видно, которая открыта: у нас нет ни рамок, ни фона (панель и без того
-    // тёмная, а лишние прямоугольники на 1280x720 читаются как кнопки).
+    // Вкладка — пилюля: активная залита приглушённым акцентом с белым текстом
+    // и подчёркнута, неактивная — тёмная поверхность с приглушённым текстом.
     const int gh_x = kMargin;
     const int loc_x = kMargin + 240;
     const char* gh = "С GitHub";
     const char* loc = "С карты";
+    const bool gh_on = (tab == OtaScreen::Tab::Github);
+    const bool loc_on = (tab == OtaScreen::Tab::Local);
 
-    ui::text(gh, gh_x, y, tab == OtaScreen::Tab::Github ? kColorGood : kColorFaint);
-    ui::text(loc, loc_x, y, tab == OtaScreen::Tab::Local ? kColorGood : kColorFaint);
+    ui::surface(gh_x, y - 4, 200, 28, gh_on ? theme::kAccentSoft : theme::kSurface, 8);
+    ui::surface(loc_x, y - 4, 200, 28, loc_on ? theme::kAccentSoft : theme::kSurface, 8);
+    ui::text(gh, gh_x + 14, y, gh_on ? theme::kText : kColorFaint, gh_on ? theme::kAccentSoft : theme::kSurface);
+    ui::text(loc, loc_x + 14, y, loc_on ? theme::kText : kColorFaint, loc_on ? theme::kAccentSoft : theme::kSurface);
 
-    M5.Display.fillRect(kMargin, y + 22, 200, 2, tab == OtaScreen::Tab::Github ? kColorGood : kColorFrame);
-    M5.Display.fillRect(kMargin + 240, y + 22, 200, 2, tab == OtaScreen::Tab::Local ? kColorGood : kColorFrame);
-    (void)right;
+    M5.Display.fillRoundRect(gh_x + 4, y + 22, 192, 3, 1, gh_on ? theme::kAccent : theme::kTrack);
+    M5.Display.fillRoundRect(loc_x + 4, y + 22, 192, 3, 1, loc_on ? theme::kAccent : theme::kTrack);
 }
 
 /// Подпись строки списка: «v1.2.0 · 2026-11-29 · 2.99 МиБ».
@@ -302,11 +312,11 @@ void draw_release_row(const ui::OtaScreen::View& view, size_t index, int width, 
     // оставляла верхние 3 px на строке, которая больше не выбрана, и это
     // читалось как «две строки подсвечены».
     // Правый край — до стрелок прокрутки: их столбец рисуется отдельно.
-    M5.Display.fillRect(kMargin - 4, y, right - 20 - (kMargin - 4), kListRowH - 2, TFT_BLACK);
+    M5.Display.fillRect(kMargin - 4, y, right - 20 - (kMargin - 4), kListRowH - 2, ui::theme::kBg);
 
-    // Выбранная строка — инверсией фона, а не рамкой: рамка на тёмном экране
-    // почти не видна и не читается с полутора метров.
-    if (sel) M5.Display.fillRect(kMargin - 4, y, right - 20 - (kMargin - 4), kListRowH - 2, kColorFrame);
+    // Выбранная строка — скруглённая подложка с акцентной полосой слева, а не
+    // рамка: рамка на тёмном экране почти не видна с полутора метров.
+    if (sel) ui::selection(kMargin - 4, y + 1, right - 20 - (kMargin - 4), kListRowH - 4);
 
     char row[160];
     release_row(r, row, sizeof(row));
@@ -314,9 +324,9 @@ void draw_release_row(const ui::OtaScreen::View& view, size_t index, int width, 
     char scratch[200];
     const char* shown_text = ui::fit_width(row, width - 40, scratch, sizeof(scratch));
     // `text_plain`, а не `text`: под глифами не заливается фон, и подсветка
-    // строки остаётся ровной полосой. С `text` каждый глиф нёс бы чёрный
-    // прямоугольник поверх зелёного — строка выглядела бы «в клетку».
-    ui::text_plain(shown_text, kMargin + 8, y, sel ? TFT_WHITE : kColorValue);
+    // строки остаётся ровной полосой. С `text` каждый глиф нёс бы плашку фона
+    // экрана поверх акцентной подложки — строка выглядела бы «в клетку».
+    ui::text_plain(shown_text, kMargin + 8, y, sel ? theme::kText : kColorValue);
 }
 
 /// Стрелки прокрутки на правом краю списка.
@@ -342,7 +352,7 @@ void draw_release_list(const ui::OtaScreen::View& view)
     // Стираем всю область списка: строк могло стать меньше (например, после
     // `Ctrl+H` список опустел), и остатки прежних строк иначе висели бы под
     // подписью.
-    M5.Display.fillRect(kMargin, kListTopY, width, kListRowsBottom - kListTopY, TFT_BLACK);
+    M5.Display.fillRect(kMargin, kListTopY, width, kListRowsBottom - kListTopY, ui::theme::kBg);
 
     // Здесь тоже обрезка по ширине, как и на строках списка, но геометрия другая:
     // подпись одна во всю ширину, и 914 px хватает на всё. Буфер общий с
@@ -367,7 +377,7 @@ void draw_release_list(const ui::OtaScreen::View& view)
 void draw_pair(int y, const char* label, const char* value, uint16_t color)
 {
     const int right = ui::tray_left_edge(M5.Display.width()) - kValuePad;
-    M5.Display.fillRect(kMargin, y - 4, right - kMargin, kRowH - 2, TFT_BLACK);
+    M5.Display.fillRect(kMargin, y - 4, right - kMargin, kRowH - 2, ui::theme::kBg);
     ui::text(label, kMargin, y, kColorLabel);
     char scratch[200];
     const char* shown = ui::fit_width(value, right - (kMargin + 220), scratch, sizeof(scratch));
@@ -399,14 +409,20 @@ void OtaScreen::draw_bar(size_t written, size_t total)
     // фона, а затем поверх него — заполнение: на трёхмиллионном образе это
     // сотни полных заливок 900x26, и панель показывает это мерцанием.
     const bool fresh = _bar_filled < 0 || _bar_total != total || _bar_filled > filled;
+    const int bar_r = kBarH / 2;
     if (fresh) {
-        M5.Display.fillRect(kMargin, kBarY, width, kBarH, kColorFrame);
-        if (filled > 0) M5.Display.fillRect(kMargin, kBarY, filled, kBarH, kColorBar);
-        M5.Display.drawRect(kMargin, kBarY, width, kBarH, kColorValue);
+        M5.Display.fillRoundRect(kMargin, kBarY, width, kBarH, bar_r, theme::kTrack);
+        if (filled > 0) M5.Display.fillRoundRect(kMargin + 2, kBarY + 2, filled, kBarH - 4, bar_r - 2, kColorBar);
+        M5.Display.drawRoundRect(kMargin, kBarY, width, kBarH, bar_r, kColorValue);
     } else if (filled > _bar_filled) {
-        // Только прирост: заливаем строго до внутреннего края рамки, иначе
-        // следующая полная отрисовка затирала бы её же.
-        M5.Display.fillRect(kMargin + _bar_filled, kBarY, filled - _bar_filled, kBarH, kColorBar);
+        // Только прирост: заливаем строго внутри рамки, не задевая её. Начало
+        // полосы (нулевой прирост) ещё скругляем, дальше — прямоугольник
+        // внутри дорожки.
+        if (_bar_filled <= 0) {
+            M5.Display.fillRoundRect(kMargin + 2, kBarY + 2, filled, kBarH - 4, bar_r - 2, kColorBar);
+        } else {
+            M5.Display.fillRect(kMargin + 2 + _bar_filled, kBarY + 2, filled - _bar_filled, kBarH - 4, kColorBar);
+        }
     }
     _bar_filled = filled;
     _bar_total = total;
@@ -417,7 +433,7 @@ void OtaScreen::draw_bar(size_t written, size_t total)
     // (70 %)» меняется раз в несколько порций, а не на каждой, и рисовать её
     // вхолостую — тоже мерцание.
     if (strcmp(label, _bar_label) != 0) {
-        M5.Display.fillRect(kMargin, kBarLabelY - 2, width, 22, TFT_BLACK);
+        M5.Display.fillRect(kMargin, kBarLabelY - 2, width, 22, ui::theme::kBg);
         ui::text(label, kMargin, kBarLabelY, kColorFaint);
         snprintf(_bar_label, sizeof(_bar_label), "%s", label);
     }
@@ -574,14 +590,14 @@ void OtaScreen::draw()
         // Заголовок и подсказка — только если фаза правда другая: при `↑↓` они
         // те же, и лишняя перерисовка добавляла бы мерцания к мерцанию.
         if (_view.phase != _drawn.phase) {
-            M5.Display.fillRect(kMargin, kTitleY - 2, right - kMargin + kValuePad, 22, TFT_BLACK);
-            ui::text(title_for(_view.phase), kMargin, kTitleY, title_color(_view.phase));
+            M5.Display.fillRect(kMargin, kTitleY - 4, right - kMargin + kValuePad, 28, theme::kBg);
+            ui::header(title_for(_view.phase), kMargin, kTitleY - 2, right + kValuePad, title_color(_view.phase));
 
             // Разделитель над подсказкой стирается вместе с полосой, поэтому
             // при смене фазы его надо вернуть — иначе после первого же
             // «читаю список…» линия исчезла бы навсегда.
-            M5.Display.fillRect(kMargin, ui::kHintY - 10, right - kMargin + kValuePad, 28, TFT_BLACK);
-            M5.Display.drawFastHLine(kMargin, ui::kHintY - 8, right - kMargin + kValuePad, kColorFrame);
+            M5.Display.fillRect(kMargin, ui::kHintY - 10, right - kMargin + kValuePad, 28, theme::kBg);
+            ui::divider_h(kMargin, ui::kHintY - 8, right - kMargin + kValuePad);
             draw_hint(_view);
         }
 
@@ -618,7 +634,7 @@ void OtaScreen::draw()
     if (_redraw_all || !_drawn_valid || in_list != was_list) {
         _redraw_all = false;
 
-        M5.Display.fillScreen(TFT_BLACK);
+        M5.Display.fillScreen(ui::theme::kBg);
         ui::draw_tray(M5.Display.width());
 
         // Экран залит целиком — полосы на панели больше нет.
@@ -627,11 +643,11 @@ void OtaScreen::draw()
 
         // Заголовок и подсказка меняются вместе с фазой, поэтому при полной
         // отрисовке рисуем их здесь, а при точечной — только если фаза другая.
-        ui::text(title_for(_view.phase), kMargin, kTitleY, title_color(_view.phase));
-        M5.Display.drawFastHLine(kMargin, ui::kHintY - 8, right - kMargin + kValuePad, kColorFrame);
+        ui::header(title_for(_view.phase), kMargin, kTitleY - 2, right + kValuePad, title_color(_view.phase));
+        ui::divider_h(kMargin, ui::kHintY - 8, right - kMargin + kValuePad);
         draw_hint(_view);
 
-        draw_tabs(_view.tab, right);
+        draw_tabs(_view.tab);
 
         // Список релизов — отдельный режим экрана: у него нет ни «источника»,
         // ни вердикта, зато есть двадцать строк. Фаза `Idle` тоже сюда: пустой
@@ -681,14 +697,14 @@ void OtaScreen::draw()
     // Точечное обновление: фаза изменилась — перерисовываем заголовок,
     // подсказку и полосу, остальное только если правда изменилось.
     if (_view.phase != _drawn.phase) {
-        M5.Display.fillRect(kMargin, kTitleY - 2, right - kMargin + kValuePad, 24, TFT_BLACK);
-        ui::text(title_for(_view.phase), kMargin, kTitleY, title_color(_view.phase));
+        M5.Display.fillRect(kMargin, kTitleY - 4, right - kMargin + kValuePad, 28, theme::kBg);
+        ui::header(title_for(_view.phase), kMargin, kTitleY - 2, right + kValuePad, title_color(_view.phase));
 
-        M5.Display.fillRect(kMargin, ui::kHintY - 2, right - kMargin + kValuePad, 20, TFT_BLACK);
+        M5.Display.fillRect(kMargin, ui::kHintY - 2, right - kMargin + kValuePad, 20, ui::theme::kBg);
         draw_hint(_view);
 
         if (_view.phase != Phase::Writing && _view.phase != Phase::Written && _view.phase != Phase::Downloading) {
-            M5.Display.fillRect(kMargin, kBarY, right - kMargin, kBarH + 30, TFT_BLACK);
+            M5.Display.fillRect(kMargin, kBarY, right - kMargin, kBarH + 34, ui::theme::kBg);
             _bar_filled = -1;  // полосы на панели больше нет
             _bar_label[0] = '\0';
         }
@@ -701,7 +717,7 @@ void OtaScreen::draw()
         // Содержимое изменилось — проще перерисовать кадр целиком, чем
         // вычислять, какая из пяти строк съехала. Это бывает редко: при
         // вердикте и при отказе, а не на каждой порции записи.
-        M5.Display.fillScreen(TFT_BLACK);
+        M5.Display.fillScreen(ui::theme::kBg);
         invalidate();
         draw();
         return;
