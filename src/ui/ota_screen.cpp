@@ -410,18 +410,25 @@ void OtaScreen::draw_bar(size_t written, size_t total)
     // сотни полных заливок 900x26, и панель показывает это мерцанием.
     const bool fresh = _bar_filled < 0 || _bar_total != total || _bar_filled > filled;
     const int bar_r = kBarH / 2;
+    const int inner_x = kMargin + 2;
+    const int inner_y = kBarY + 2;
+    const int inner_h = kBarH - 4;
+    const int inner_r = bar_r - 2;
     if (fresh) {
         M5.Display.fillRoundRect(kMargin, kBarY, width, kBarH, bar_r, theme::kTrack);
-        if (filled > 0) M5.Display.fillRoundRect(kMargin + 2, kBarY + 2, filled, kBarH - 4, bar_r - 2, kColorBar);
+        if (filled > 0) M5.Display.fillRoundRect(inner_x, inner_y, filled, inner_h, inner_r, kColorBar);
         M5.Display.drawRoundRect(kMargin, kBarY, width, kBarH, bar_r, kColorValue);
     } else if (filled > _bar_filled) {
-        // Только прирост: заливаем строго внутри рамки, не задевая её. Начало
-        // полосы (нулевой прирост) ещё скругляем, дальше — прямоугольник
-        // внутри дорожки.
-        if (_bar_filled <= 0) {
-            M5.Display.fillRoundRect(kMargin + 2, kBarY + 2, filled, kBarH - 4, bar_r - 2, kColorBar);
+        // Только прирост: заливаем строго внутри рамки, не задевая её. Прямоугольник
+        // на всю высоту внутренней полосы допустим лишь в её середине: на
+        // скруглённых концах он залезал бы на рамку (угол заполнения выходил за
+        // неё). Поэтому конец полосы перерисовываем скруглённым, а пока ширина
+        // меньше диаметра скругления — перерисовываем заполнение целиком.
+        if (_bar_filled < inner_r * 2) {
+            M5.Display.fillRoundRect(inner_x, inner_y, filled, inner_h, inner_r, kColorBar);
         } else {
-            M5.Display.fillRect(kMargin + 2 + _bar_filled, kBarY + 2, filled - _bar_filled, kBarH - 4, kColorBar);
+            M5.Display.fillRect(inner_x + _bar_filled - inner_r, inner_y, filled - _bar_filled, inner_h, kColorBar);
+            M5.Display.fillRoundRect(inner_x + filled - inner_r * 2, inner_y, inner_r * 2, inner_h, inner_r, kColorBar);
         }
     }
     _bar_filled = filled;
