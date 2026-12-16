@@ -188,7 +188,20 @@ void NotesScreen::init(hw::DocStore& docs, hw::SettingsStore& settings)
     _row_offsets = static_cast<uint32_t*>(heap_caps_malloc((kMaxRows + 1) * sizeof(uint32_t), MALLOC_CAP_SPIRAM));
     if (_row_offsets == nullptr) _row_offsets = static_cast<uint32_t*>(malloc((kMaxRows + 1) * sizeof(uint32_t)));
 
+    // Буферы рендера markdown — тоже в PSRAM: строки (24 КБ), текст строк
+    // (96 КБ) и временная копия строки исходника (до 64 КБ). Без них просмотр
+    // покажет документ как раньше, обычным текстом.
+    _md_lines = static_cast<mdlayout::Line*>(heap_caps_malloc(kMaxMdRows * sizeof(mdlayout::Line), MALLOC_CAP_SPIRAM));
+    if (_md_lines == nullptr) _md_lines = static_cast<mdlayout::Line*>(malloc(kMaxMdRows * sizeof(mdlayout::Line)));
+    _md_text = static_cast<char*>(heap_caps_malloc(kMaxMdTextBytes, MALLOC_CAP_SPIRAM));
+    if (_md_text == nullptr) _md_text = static_cast<char*>(malloc(kMaxMdTextBytes));
+    _md_scratch = static_cast<char*>(heap_caps_malloc(kMaxDocBytes + 2, MALLOC_CAP_SPIRAM));
+    if (_md_scratch == nullptr) _md_scratch = static_cast<char*>(malloc(kMaxDocBytes + 2));
+
+    _md_ok = _md_lines != nullptr && _md_text != nullptr && _md_scratch != nullptr;
+
     if (_text == nullptr || _row_offsets == nullptr) Serial.println("Заметки: не хватило памяти под буферы");
+    if (!_md_ok) Serial.println("Заметки: не хватило памяти под рендер markdown");
 }
 
 void NotesScreen::onEnter()
@@ -388,6 +401,7 @@ bool NotesScreen::open_doc(const char* rel)
     _notice_ok = false;
 
     after_edit(false);
+    rebuild_md();
     _scroll = 0;
     _scroll_delta = 0;
     _redraw_all = true;
@@ -447,6 +461,34 @@ void NotesScreen::after_edit(bool text_changed)
     _redraw_caret = true;
 }
 
+void NotesScreen::rebuild_md()
+{
+    _md_truncated = false;
+    _md_table_cut = false;
+    if (!_md_ok || _ed.data == nullptr) return;
+
+    // Ширина — как у редактора: отступ слева, отступ справа и колонка полосы
+    // прокрутки (в просмотре её нет, но текст не должен упираться в край).
+    const int room = M5.Display.width() - 2 * kMargin - kScrollW;
+    const size_t width = room > 0 ? static_cast<size_t>(room / glyph_w()) : chars_per_line();
+
+    const mdlayout::Buffers buf{_md_lines, kMaxMdRows, _md_text, kMaxMdTextBytes, _md_scratch, kMaxDocBytes + 2};
+    const mdlayout::Result r = mdlayout::layout(_ed.data, _ed.len, width, buf);
+
+    _rows = static_cast<int>(r.rows) > 0 ? static_cast<int>(r.rows) : 1;
+    // Таблица шириной не по экрану — отдельная причина обрезки: о ней экран
+    // говорит словами «таблица шире экрана», а не «показано начало».
+    _md_table_cut = r.table_cut;
+    _md_truncated = r.truncated;
+    // Строка в Serial — для приёмки без глаз у экрана: видно, что просмотр
+    // идёт через markdown, сколько строк и не обрезана ли таблица.
+    Serial.printf("Архив: markdown %u строк%s%s\n", static_cast<unsigned>(_rows),
+        _md_table_cut ? ", таблица шире экрана" : "", _md_truncated && !_md_table_cut ? ", показано начало" : "");
+    const int max_scroll = _rows > text_rows() ? _rows - text_rows() : 0;
+    if (_scroll < 0) _scroll = 0;
+    if (_scroll > max_scroll) _scroll = max_scroll;
+}
+
 void NotesScreen::begin_edit()
 {
     if (_ed.data == nullptr) return;
@@ -454,6 +496,10 @@ void NotesScreen::begin_edit()
     // Каретка в начало: правка начинается с осмотра, а не с конца текста.
     _ed.caret = 0;
     _desired_col = 0;
+    // Редактор рисует построчную раскладку textlayout: после просмотра в
+    // _rows и _row_offsets лежит markdown, и без пересчёта он нарисовал бы
+    // не то число строк (и каретка уехала бы за пределы текста).
+    after_edit(false);
     _scroll = 0;
     _scroll_delta = 0;
     _redraw_all = true;
@@ -551,6 +597,7 @@ void NotesScreen::request_leave_edit()
 
     set_mode(Mode::View);
     after_edit(false);
+    rebuild_md();
     _redraw_all = true;
 }
 
@@ -1310,6 +1357,14 @@ void NotesScreen::draw_text(bool with_caret)
     _drawn_caret_row = -1;
     _drawn_caret_col = -1;
 
+    // Просмотр рисует markdown: заголовки, списки, цитаты, код, таблицы.
+    // Редактор остаётся построчным: каретке нужно однозначное соответствие
+    // «символ → строка/столбец», и разметка там только мешала бы.
+    if (!with_caret && _md_ok) {
+        draw_view_text();
+        return;
+    }
+
     // Чистим до строки состояния, а не до последней строки сетки: между ними
     // 8 пикселей, и в них оставались бы обрезки строк списка, из которого
     // документ открыли.
@@ -1335,9 +1390,64 @@ void NotesScreen::draw_text(bool with_caret)
     if (with_caret) draw_caret();
 }
 
+/// Цвет строки markdown по её стилю. Палитра та же, что у всего интерфейса:
+/// заголовки — акценты, цитаты — приглушённый текст, код — мятный, рамки
+/// таблиц — цвет разделителей.
+static uint16_t md_color(uint8_t style)
+{
+    switch (static_cast<mdlayout::Style>(style)) {
+    case mdlayout::Style::Heading1: return theme::kCyan;
+    case mdlayout::Style::Heading2: return theme::kAccent;
+    case mdlayout::Style::Heading3: return theme::kText;
+    case mdlayout::Style::ListItem: return theme::kText;
+    case mdlayout::Style::Quote: return theme::kTextDim;
+    case mdlayout::Style::Code: return theme::kSuccess;
+    case mdlayout::Style::TableHeader: return theme::kAccent;
+    case mdlayout::Style::TableCell: return theme::kText;
+    case mdlayout::Style::TableBorder: return theme::kBorder;
+    case mdlayout::Style::Rule: return theme::kBorder;
+    case mdlayout::Style::Normal: return theme::kText;
+    }
+    return theme::kText;
+}
+
+/// Нарисовать окно просмотра в режиме markdown.
+void NotesScreen::draw_view_text()
+{
+    M5.Display.fillRect(0, kTextY, M5.Display.width(), status_y() - kTextY, ui::theme::kBg);
+    if (_md_lines == nullptr || _md_text == nullptr) return;
+
+    for (int i = 0; i < text_rows(); ++i) {
+        const int row = _scroll + i;
+        if (row >= _rows) break;
+        draw_md_row(row);
+    }
+    _drawn_scroll = _scroll;
+}
+
+/// Нарисовать одну строку markdown по её номеру в раскладке.
+void NotesScreen::draw_md_row(int row)
+{
+    if (_md_lines == nullptr || _md_text == nullptr) return;
+    if (row < 0 || row >= _rows) return;
+
+    const int screen_row = row - _scroll;
+    if (screen_row < 0 || screen_row >= text_rows()) return;
+
+    const mdlayout::Line& ln = _md_lines[row];
+    const char* line = _md_text + ln.offset;
+    const int y = kTextY + screen_row * kLineH;
+    M5.Display.fillRect(0, y, M5.Display.width(), kLineH, ui::theme::kBg);
+    ui::text_plain(line, kMargin, y, md_color(ln.style));
+}
+
 /// Нарисовать одну строку окна по её номеру в раскладке.
 void NotesScreen::draw_text_row(int row)
 {
+    if (md_active()) {
+        draw_md_row(row);
+        return;
+    }
     if (row < 0 || row >= _rows || _row_offsets == nullptr) return;
 
     const int screen_row = row - _scroll;
@@ -1450,7 +1560,12 @@ void NotesScreen::draw_status()
     static char buf[176];
 
     if (_mode == Mode::View) {
-        snprintf(buf, sizeof(buf), "%d строк · Enter — править · ↑↓ — прокрутка", _rows);
+        if (_md_table_cut)
+            snprintf(buf, sizeof(buf), "%d строк · таблица шире экрана · Enter — править", _rows);
+        else if (_md_truncated)
+            snprintf(buf, sizeof(buf), "%d строк · показано начало · Enter — править", _rows);
+        else
+            snprintf(buf, sizeof(buf), "%d строк · Enter — править · ↑↓ — прокрутка", _rows);
         ui::text(buf, kMargin, status_y(), kColorFaint);
     } else {
         size_t row = 0;

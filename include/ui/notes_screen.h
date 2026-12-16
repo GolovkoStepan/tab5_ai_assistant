@@ -33,6 +33,7 @@
 #include "util/doc_api.h"
 #include "util/doc_path.h"
 #include "util/front_matter.h"
+#include "util/md_layout.h"
 #include "util/text_edit.h"
 
 namespace ui {
@@ -46,9 +47,17 @@ public:
     /// Сколько документов показываем в списке за раз.
     static constexpr size_t kMaxListedDocs = docapi::kMaxListedDocs;
 
-    /// Предел строк раскладки текста. Документ в 64 КБ кириллицы при ~90
-    /// символах в строке даёт около 400 строк; 1024 — запас втрое.
+    /// Предел строк раскладки текста редактора. Документ в 64 КБ кириллицы при
+    /// ~90 символах в строке даёт около 400 строк; 1024 — запас втрое.
     static constexpr size_t kMaxRows = 1024;
+
+    /// Предел визуальных строк просмотра (markdown). Пустые строки, абзацы и
+    /// переносы таблиц дают строк больше, чем в редакторе, поэтому запас вдвое.
+    static constexpr size_t kMaxMdRows = 2048;
+
+    /// Буфер видимого текста просмотра: строки с префиксами (`│ `, `• `,
+    /// отступы списков) длиннее исходника, в худшем случае — вдвое.
+    static constexpr size_t kMaxMdTextBytes = 96 * 1024;
 
     /// Длина поискового запроса.
     static constexpr size_t kMaxQuery = 96;
@@ -182,6 +191,14 @@ private:
     bool shift_text(int dy);
     /// Нарисовать одну строку документа по её номеру в раскладке.
     void draw_text_row(int row);
+    /// Нарисовать окно просмотра (markdown или, при нехватке памяти, текст).
+    void draw_view_text();
+    /// Нарисовать одну строку отрисованного markdown по номеру в раскладке.
+    void draw_md_row(int row);
+    /// Пересчитать раскладку markdown для просмотра.
+    void rebuild_md();
+    /// Активен ли рендер markdown (просмотр и буферы выделены).
+    bool md_active() const { return _mode == Mode::View && _md_ok; }
     /// Нарисовать каретку на текущем месте и стереть её со старого.
     void draw_caret();
     void draw_status();
@@ -226,6 +243,19 @@ private:
     /// В PSRAM: 4 КБ на стеке задачи интерфейса — половина её бюджета, а
     /// раскладка пересчитывается на каждый введённый символ.
     uint32_t* _row_offsets{nullptr};
+
+    /// Буферы рендера markdown (только просмотр): строки, текст с нулями,
+    /// временный под одну исходную строку. В PSRAM: документ до 64 КБ, на
+    /// стеке задачи интерфейса столько не поместится.
+    mdlayout::Line* _md_lines{nullptr};
+    char* _md_text{nullptr};
+    char* _md_scratch{nullptr};
+    /// Все три буфера выделены: без них просмотр рисует текст как раньше.
+    bool _md_ok{false};
+    /// Широкая таблица не влезла в экран целиком (см. draw_status).
+    bool _md_truncated{false};
+    /// Обрезка случилась из-за ширины таблицы, а не из-за буфера строк.
+    bool _md_table_cut{false};
 
     /// Есть несохранённые правки.
     bool _dirty{false};
