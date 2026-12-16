@@ -230,6 +230,16 @@ void test_tilde_fence()
     assert_row(0, mdlayout::Style::Code, "код");
 }
 
+/// `~~~текст~~~` на одной строке — зачёркнутый текст, а не ограда кода:
+/// иначе незакрытая ограда съела бы остаток документа.
+void test_strikethrough_inline_not_fence()
+{
+    const mdlayout::Result r = run("~~~зачёркнутый текст~~~\nпосле", 40);
+    TEST_ASSERT_EQUAL_UINT(2, r.rows);
+    assert_row(0, mdlayout::Style::Normal, "зачёркнутый текст");
+    assert_row(1, mdlayout::Style::Normal, "после");
+}
+
 // --- Линия ------------------------------------------------------------------
 
 void test_rule_is_full_width()
@@ -307,6 +317,26 @@ void test_table_fits_width_and_then_shrinks()
     TEST_ASSERT_EQUAL_UINT(5, r.rows);
     for (size_t i = 0; i < 5; ++i)
         TEST_ASSERT_EQUAL_UINT(13, columns(row_text(i)));
+}
+
+void test_inline_strikethrough_removed()
+{
+    const mdlayout::Result r = run("до ~~зачёркнутый текст~~ после", 40);
+    TEST_ASSERT_EQUAL_UINT(1, r.rows);
+    assert_row(0, mdlayout::Style::Normal, "до зачёркнутый текст после");
+    TEST_ASSERT_EQUAL_UINT(1, run("10~20 градусов", 40).rows);
+    assert_row(0, mdlayout::Style::Normal, "10~20 градусов");
+}
+
+void test_checklist_markers()
+{
+    const mdlayout::Result r = run("- [x] Сделано\n- [ ] Не сделано\n- [X] Тоже\n   1. [x] Подшаг", 40);
+    TEST_ASSERT_EQUAL_UINT(4, r.rows);
+    assert_row(0, mdlayout::Style::ListItem, "✓ Сделано");
+    assert_row(1, mdlayout::Style::ListItem, "□ Не сделано");
+    assert_row(2, mdlayout::Style::ListItem, "✓ Тоже");
+    // Нумерованный чек-лист маркером списка не является: остаётся как есть.
+    assert_row(3, mdlayout::Style::ListItem, "   1. [x] Подшаг");
 }
 
 void test_inline_markup_inside_table_removed()
@@ -467,12 +497,15 @@ int main(int, char**)
     RUN_TEST(test_code_is_not_reformatted_inline);
     RUN_TEST(test_code_wraps_hard_at_width);
     RUN_TEST(test_tilde_fence);
+    RUN_TEST(test_strikethrough_inline_not_fence);
     RUN_TEST(test_rule_is_full_width);
     RUN_TEST(test_table_has_borders_and_alignment);
     RUN_TEST(test_table_without_outer_pipes);
     RUN_TEST(test_table_align_colon);
     RUN_TEST(test_table_cell_wraps_inside_column);
     RUN_TEST(test_table_fits_width_and_then_shrinks);
+    RUN_TEST(test_inline_strikethrough_removed);
+    RUN_TEST(test_checklist_markers);
     RUN_TEST(test_inline_markup_inside_table_removed);
     RUN_TEST(test_missing_cells_are_empty);
     RUN_TEST(test_too_many_columns_truncated_flag);

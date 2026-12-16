@@ -89,6 +89,10 @@ public:
     /// Конец предложения: точка и пробел, если её ещё нет.
     void sentence_end()
     {
+        // Пробел в конце (например, после перевода строки) не оставляем перед
+        // точкой: иначе получится «Сделано . Не сделано».
+        while (_used > 0 && _buf[_used - 1] == ' ')
+            --_used;
         if (_used == 0) return;
         char last = _buf[_used - 1];
         if (last == '.' || last == '!' || last == '?' || last == ':' || last == ';') {
@@ -215,6 +219,15 @@ size_t prepare(const char* src, size_t len, size_t max_chars, char* out, size_t 
         if (line_start && (c == '-' || c == '*' || c == '+') && i + 1 < body_len && src[i + 1] == ' ') {
             w.sentence_end();
             i += 2;
+            // Чек-лист `- [x] Сделано`: маркер не читаем вслух, пробелы
+            // после него тоже лишние.
+            if (i + 3 <= body_len && src[i] == '[' && src[i + 2] == ']' &&
+                (src[i + 1] == 'x' || src[i + 1] == 'X' || src[i + 1] == ' ') &&
+                (i + 3 == body_len || src[i + 3] == ' ' || src[i + 3] == '\t' || src[i + 3] == '\n')) {
+                i += 3;
+                while (i < body_len && (src[i] == ' ' || src[i] == '\t'))
+                    ++i;
+            }
             line_start = false;
             continue;
         }
@@ -222,6 +235,13 @@ size_t prepare(const char* src, size_t len, size_t max_chars, char* out, size_t 
         // Нумерованный список `1. ` и `1) ` — число оставляем: «первый пункт»
         // вслух читается хуже, чем «один».
         line_start = false;
+
+        // Картинка `![подпись](адрес)`: восклицательный знак не часть подписи,
+        // а скобки и адрес снимаются ниже, как у обычной ссылки.
+        if (c == '!' && i + 1 < body_len && src[i + 1] == '[') {
+            ++i;
+            continue;
+        }
 
         // Ссылка `[текст](адрес)` → текст. Если текст пуст — адрес.
         if (c == '[') {
@@ -240,6 +260,41 @@ size_t prepare(const char* src, size_t len, size_t max_chars, char* out, size_t 
                     continue;
                 }
             }
+        }
+
+        // Зачёркнутый `~~текст~~`: маркеры не читаем вслух, текст остаётся.
+        // Одиночная тильда («10~20 градусов») — не разметка.
+        if (c == '~') {
+            size_t open = 0;
+            while (i + open < body_len && src[i + open] == '~')
+                ++open;
+            if (open >= 2) {
+                size_t k = i + open;
+                size_t close_run = 0;
+                while (k < body_len && src[k] != '\n') {
+                    if (src[k] == '~') {
+                        size_t run = 0;
+                        while (k + run < body_len && src[k + run] == '~')
+                            ++run;
+                        if (run >= 2) {
+                            close_run = run;
+                            break;
+                        }
+                        k += run;
+                        continue;
+                    }
+                    ++k;
+                }
+                if (close_run >= 2) {
+                    w.str(src + i + open, k - (i + open));
+                    i = k + close_run;
+                    continue;
+                }
+            }
+            for (size_t k = 0; k < open; ++k)
+                w.ch('~');
+            i += open;
+            continue;
         }
 
         // `**жирный**`, `__жирный__`, `*курсив*`, `_курсив_`, `` `код` ``:

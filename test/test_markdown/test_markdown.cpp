@@ -59,6 +59,54 @@ void test_single_asterisk_kept()
     check("2 * 3 = 6", "2 * 3 = 6");
 }
 
+/// Зачёркнутый `~~текст~~` (и тройные тильды): маркеры снимаются, текст остаётся.
+void test_strikethrough_removed()
+{
+    check("~~зачёркнутый текст~~", "зачёркнутый текст");
+    check("~~~зачёркнутый текст~~~", "зачёркнутый текст");
+    check("до ~~a~~ и ~~b~~ после", "до a и b после");
+}
+
+/// Одиночная тильда — не разметка: «10~20 градусов» остаётся как есть.
+void test_single_tilde_kept()
+{
+    check("10~20 градусов", "10~20 градусов");
+    check("~5 минут", "~5 минут");
+}
+
+/// Чек-лист: маркер `[x]`/`[ ]` становится галочкой или квадратом.
+void test_checkbox_marker_shown()
+{
+    check("- [x] Сделано\n- [ ] Не сделано", "- ✓ Сделано\n- □ Не сделано");
+    check("* [X] тоже отмечено", "* ✓ тоже отмечено");
+}
+
+/// Картинка `![подпись](адрес)` → подпись, восклицательный знак не лишний.
+void test_image_becomes_text()
+{
+    check("![картинка](https://x.ru/a.png)", "картинка");
+    check("![](https://x.ru/a.png)", "https://x.ru/a.png");
+    check("Важно! [ссылка](https://x.ru) тут", "Важно! ссылка тут");
+}
+
+/// Вложенная разметка снимается послойно: жирный с курсивом внутри, тильды
+/// с жирным, курсив в ссылке.
+void test_nested_markup()
+{
+    check("**жирный и *курсив* внутри**", "жирный и курсив внутри");
+    check("**a ~~b~~ c**", "a b c");
+    check("~~a **b** и `код`~~", "a b и код");
+    check("**a _b_ c** и *d `e` f*", "a b c и d e f");
+}
+
+/// Внутри кода `...` маркеры — обычный текст, их трогать нельзя.
+void test_code_content_kept()
+{
+    check("`**не жирный**`", "**не жирный**");
+    check("код `~~не тильды~~` тут", "код ~~не тильды~~ тут");
+    check("**a `код` b**", "a код b");
+}
+
 /// Знак списка остаётся: пункт иначе слипнется с абзацем.
 void test_bullet_kept()
 {
@@ -96,6 +144,8 @@ void test_needed()
     TEST_ASSERT_FALSE(md::needed("обычный текст", 0));
     TEST_ASSERT_TRUE(md::needed("ссылка [a](b)", 0));
     TEST_ASSERT_TRUE(md::needed("**жирный**", 0));
+    TEST_ASSERT_TRUE(md::needed("~~зачёркнутый~~", 0));
+    TEST_ASSERT_FALSE(md::needed("10~20 градусов", 0));
     TEST_ASSERT_TRUE(md::needed("# заголовок", 0));
     TEST_ASSERT_FALSE(md::needed("", 0));
     TEST_ASSERT_FALSE(md::needed(nullptr, 0));
@@ -163,6 +213,12 @@ int main(int, char**)
     RUN_TEST(test_empty_link_text_keeps_url);
     RUN_TEST(test_link_with_parens_in_url);
     RUN_TEST(test_bold_and_italic);
+    RUN_TEST(test_strikethrough_removed);
+    RUN_TEST(test_single_tilde_kept);
+    RUN_TEST(test_checkbox_marker_shown);
+    RUN_TEST(test_image_becomes_text);
+    RUN_TEST(test_nested_markup);
+    RUN_TEST(test_code_content_kept);
     RUN_TEST(test_snake_case_kept);
     RUN_TEST(test_single_asterisk_kept);
     RUN_TEST(test_bullet_kept);

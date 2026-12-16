@@ -453,6 +453,18 @@ bool fence_at(const char* src, size_t begin, size_t end, char& ch, size_t& count
     while (p + n < end && src[p + n] == c)
         ++n;
     if (n < 3) return false;
+    // `~~~текст~~~` на одной строке — зачёркнутый текст, а не открывающая
+    // ограда: иначе незакрытый блок кода съел бы её и весь остаток заметки.
+    {
+        const size_t rest = trim_right(src, p + n, end);
+        const size_t rest_text = trim_left(src, p + n, rest);
+        if (rest_text < rest && src[rest - 1] == c) {
+            size_t tail = 0;
+            while (rest - tail > rest_text && src[rest - 1 - tail] == c)
+                ++tail;
+            if (tail >= 3 && rest - tail > rest_text) return false;
+        }
+    }
     ch = c;
     count = n;
     has_info = trim_left(src, p + n, end) < end;
@@ -485,6 +497,18 @@ size_t list_marker(const char* src, size_t begin, size_t end, size_t& indent, ch
 
     const char c = src[p];
     if ((c == '-' || c == '*' || c == '+') && p + 1 < end && src[p + 1] == ' ') {
+        // Чек-лист `- [x] Сделано` / `- [ ] Не сделано`: маркер `[x]`/`[ ]`
+        // не показываем, вместо точки — галочка или пустой квадрат. Оба
+        // глифа есть в `efontJA_16` (проверяет `check_font_glyphs.py`).
+        size_t q = p + 1;
+        while (q < end && src[q] == ' ')
+            ++q;
+        if (q + 3 <= end && src[q] == '[' && src[q + 2] == ']' &&
+            (src[q + 1] == 'x' || src[q + 1] == 'X' || src[q + 1] == ' ') &&
+            (q + 3 == end || src[q + 3] == ' ' || src[q + 3] == '\t')) {
+            snprintf(out, out_len, "%s", src[q + 1] == ' ' ? "□ " : "✓ ");
+            return q + 3 - begin;
+        }
         snprintf(out, out_len, "• ");
         return p + 1 - begin;
     }

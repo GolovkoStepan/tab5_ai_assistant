@@ -52,6 +52,19 @@ void test_prepare_strips_bold_and_code()
     TEST_ASSERT_EQUAL_STRING("Это важно и код в тексте.", out);
 }
 
+void test_prepare_strips_strikethrough_and_checkbox()
+{
+    char out[512];
+    prep("Тут ~~зачёркнуто~~ и 10~20 градусов.", 0, out, sizeof(out));
+    TEST_ASSERT_EQUAL_STRING("Тут зачёркнуто и 10~20 градусов.", out);
+
+    prep("- [x] Сделано\n- [ ] Не сделано", 0, out, sizeof(out));
+    TEST_ASSERT_EQUAL_STRING("Сделано. Не сделано", out);
+
+    prep("![картинка](https://x.ru/a.png)", 0, out, sizeof(out));
+    TEST_ASSERT_EQUAL_STRING("картинка", out);
+}
+
 void test_prepare_keeps_lone_asterisk()
 {
     // Одиночная звёздочка — умножение или сноска, не разметка.
@@ -167,6 +180,7 @@ int main(int, char**)
     RUN_TEST(test_prepare_keeps_word_sources_in_middle);
     RUN_TEST(test_prepare_strips_markdown_link);
     RUN_TEST(test_prepare_strips_bold_and_code);
+    RUN_TEST(test_prepare_strips_strikethrough_and_checkbox);
     RUN_TEST(test_prepare_keeps_lone_asterisk);
     RUN_TEST(test_prepare_joins_lines_into_sentences);
     RUN_TEST(test_prepare_strips_list_marker);
